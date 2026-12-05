@@ -6,11 +6,14 @@ probes and probe process groups are owned by a small broker process, so a
 caller that disappears cannot strand a slot or leave a probe running.
 """
 import fcntl
+import hashlib
 import json
 import os
 import select
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -46,6 +49,79 @@ class Cancelled(Exception):
     def __init__(self, message='localization cancelled', observations=()):
         super().__init__(message)
         self.observations = tuple(observations)
+
+
+class ReleaseStorageFull(RuntimeError):
+    """A pool cannot retain another complete release payload."""
+
+
+_MAX_RELEASE_DATA = 1024 * 1024
+_MAX_RELEASE_LIMIT = 32 * 1024 * 1024
+_MIN_RELEASE_LIMIT = 2
+_RELEASE_CHUNK = 64 * 1024
+
+
+def _release_size(value, name):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_RELEASE_DATA:
+        raise ValueError(f'{name} declared size must be an integer between 1 and 1 MiB')
+    return value
+
+
+def _release_limit(value):
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not _MIN_RELEASE_LIMIT <= value <= _MAX_RELEASE_LIMIT):
+        raise ValueError('byte_limit must be an integer between 2 bytes and 32 MiB')
+    return value
+
+
+class _ObjectPairs(list):
+    """Marks the raw key/value pairs seen only for a JSON object."""
+
+
+def _decode_manifest(data, size):
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError('release manifest must be valid UTF-8 JSON') from None
+    try:
+        # ``object_pairs_hook`` exposes duplicate keys, which plain ``json``
+        # hides, and a dedicated marker distinguishes an object from an array
+        # whose elements happen to look like key/value pairs.
+        pairs = json.loads(text, object_pairs_hook=_ObjectPairs)
+    except ValueError:
+        raise ValueError('release manifest must be a JSON object') from None
+    if not isinstance(pairs, _ObjectPairs):
+        raise ValueError('release manifest must be a JSON object')
+    manifest = {}
+    for key, value in pairs:
+        if not isinstance(key, str) or not key:
+            raise ValueError('release manifest version keys must be non-empty strings')
+        if key in manifest:
+            raise ValueError(f'duplicate release manifest version {key!r}')
+        if not isinstance(value, str):
+            raise ValueError(f'release manifest value for {key!r} must be a string')
+        manifest[key] = value
+    if not 2 <= len(manifest) <= 128:
+        raise ValueError('release manifest must contain between 2 and 128 versions')
+    canonical = json.dumps(manifest, ensure_ascii=False, sort_keys=True,
+                           separators=(',', ':')).encode('utf-8')
+    if len(canonical) > size:
+        raise ValueError('release manifest does not fit its declared size')
+    return canonical, manifest
+
+
+def _decode_program(data, size):
+    if not data:
+        raise ValueError('release program must be non-empty')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError('release program must be valid UTF-8 Python source') from None
+    try:
+        compile(text, '<release-program>', 'exec')
+    except (SyntaxError, ValueError):
+        raise ValueError('release program must be valid UTF-8 Python source') from None
+    return data, text
 
 
 def locate(revisions, command, *, timeout=3):
@@ -207,6 +283,213 @@ def _rpc(root, message):
         sock.close()
 
 
+def _storage_lock(root):
+    """Cross-process lock serialising quota checks and payload writes."""
+    handle = open(root / '.storage.lock', 'a+b')
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        handle.close()
+        raise
+    return handle
+
+
+def _payload_bytes(root):
+    """Quota usage of the payloads stored in a pool directory.
+
+    Only ``gen-*`` generation directories and top-level ``manifest-*`` /
+    ``program-*`` files are payloads; the pool's metadata and lock files are
+    free.  Each distinct inode is charged its length exactly once, no matter
+    how many names or open handles refer to the same underlying content.
+    Unlinked payloads are no longer listed, so deleting a generation frees its
+    space immediately while an already-open handle keeps working.
+    """
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    sizes = {}
+    pending = [name for name in names
+               if name.startswith('gen-') or name.startswith('manifest-')
+               or name.startswith('program-')]
+    while pending:
+        name = pending.pop()
+        path = root / name
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                pending.extend(os.path.join(name, entry) for entry in os.listdir(path))
+            except OSError:
+                pass
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            continue
+        sizes[(info.st_dev, info.st_ino)] = info.st_size
+    return sum(sizes.values())
+
+
+def _release_ident(manifest_name, manifest, program_name, program):
+    """Identifier derived from the stored files and their installed names."""
+    digest = hashlib.sha256()
+    for name, payload, kind in ((manifest_name, manifest, b'manifest'),
+                                (program_name, program, b'program')):
+        digest.update(kind + b'\0' + name.encode('ascii') + b'\0')
+        digest.update(payload + b'\0')
+    return digest.hexdigest()
+
+
+def _read_exact(source, expected):
+    """Yield the declared bytes of one source stream.
+
+    ``read(n)`` may return fewer bytes, block, or raise ``OSError``; a block
+    is simply retried by the next ``read`` call and an ``OSError`` propagates
+    unchanged.  Empty reads before the declared length mean the stream ended
+    early; a non-empty read after it means the stream is overlong.
+    """
+    received = 0
+    while received < expected:
+        chunk = source.read(min(_RELEASE_CHUNK, expected - received))
+        if not isinstance(chunk, bytes):
+            raise ValueError('source stream must yield bytes')
+        if not chunk:
+            raise ValueError('source stream ended before the declared release size')
+        if len(chunk) > expected - received:
+            raise ValueError('source stream exceeds the declared release size')
+        received += len(chunk)
+        yield chunk
+    if source.read(1):
+        raise ValueError('source stream exceeds the declared release size')
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if not written:
+            raise OSError('could not store release payload')
+        view = view[written:]
+
+
+class _ReleaseImport:
+    """Receive, check and install one pair of release payloads.
+
+    The broker grants a single-publish reservation for the declared lengths
+    before any input is read.  This class then holds the cross-process storage
+    lock while it drains both streams from the caller's binary streams, charging
+    every chunk against the pool quota before it is stored.  On success both
+    files are complete; the broker only records them as the active generation.
+    """
+
+    def __init__(self, pool, manifest, program, manifest_size, program_size, byte_limit):
+        self._root = pool._root
+        self._manifest_source = manifest
+        self._program_source = program
+        self._manifest_size = manifest_size
+        self._program_size = program_size
+        self._byte_limit = byte_limit
+        self._token = uuid.uuid4().hex
+        self._manifest_name = 'manifest-' + uuid.uuid4().hex
+        self._program_name = 'program-' + uuid.uuid4().hex
+        self._declared = manifest_size + program_size
+        self._written = 0
+        # Bytes reserved for this import that are not yet visible on disk.  The
+        # broker adds this to its own usage, so a stalled import always looks
+        # reserved even before it has stored anything.
+        self._inflight = self._declared
+        self._manifest = None
+        self._program = None
+        self._ident = None
+
+    def run(self):
+        reply = _rpc(self._root, {
+            'op': 'publish_start', 'token': self._token,
+            'manifest_size': self._manifest_size,
+            'program_size': self._program_size,
+            'byte_limit': self._byte_limit,
+            'owner_pid': os.getpid(),
+            'manifest_name': self._manifest_name,
+            'program_name': self._program_name,
+            'inflight': self._declared,
+        })
+        self._reject(reply)
+        try:
+            self._receive()
+            completed = _rpc(self._root, {
+                'op': 'publish_finish', 'token': self._token,
+                'manifest_name': self._manifest_name,
+                'program_name': self._program_name,
+                'ident': self._ident,
+            })
+        except BaseException:
+            self._abort()
+            raise
+        if not completed.get('ok'):
+            self._abort()
+            self._reject(completed)
+        return self._ident
+
+    def _reject(self, reply):
+        if reply.get('ok'):
+            return
+        kind = reply.get('kind')
+        message = reply.get('message', 'release rejected by pool')
+        if kind == 'storage':
+            raise ReleaseStorageFull(message)
+        if kind == 'runtime':
+            raise RuntimeError(message)
+        raise ValueError(message)
+
+    def _abort(self):
+        """Return the reservation and drop any not-yet-installed payload."""
+        try:
+            reply = _rpc(self._root, {'op': 'publish_abort', 'token': self._token})
+        except Exception:
+            reply = {}
+        if reply.get('ok') and reply.get('owned'):
+            for name in (self._manifest_name, self._program_name):
+                try:
+                    os.unlink(self._root / name)
+                except OSError:
+                    pass
+
+    def _receive(self):
+        self._manifest = self._store(self._manifest_source, self._manifest_size,
+                                     self._manifest_name)
+        self._program = self._store(self._program_source, self._program_size,
+                                    self._program_name)
+        _decode_manifest(self._manifest, self._manifest_size)
+        _decode_program(self._program, self._program_size)
+        self._ident = _release_ident(self._manifest_name, self._manifest,
+                                     self._program_name, self._program)
+
+    def _store(self, source, expected, name):
+        target = self._root / name
+        data = bytearray()
+        try:
+            fd = os.open(str(target),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            raise ValueError('could not create release payload in the pool') from None
+        try:
+            for chunk in _read_exact(source, expected):
+                with _storage_lock(self._root):
+                    # Stored bytes plus this reservation's remaining bytes.
+                    if _payload_bytes(self._root) + (self._declared - self._written) > self._byte_limit:
+                        raise ReleaseStorageFull('pool release storage is full')
+                _write_all(fd, chunk)
+                data.extend(chunk)
+                self._written += len(chunk)
+                self._inflight = self._declared - self._written
+                _rpc(self._root, {'op': 'publish_progress', 'token': self._token,
+                                  'inflight': self._inflight})
+        finally:
+            os.close(fd)
+        return bytes(data)
+
+
 class ProbePool:
     """A host-local probe pool addressed by a shared directory.
 
@@ -233,6 +516,32 @@ class ProbePool:
     def slots(self):
         return self._slots
 
+    def active_release(self):
+        """The identifier of the currently active release, or ``None``."""
+        reply = _rpc(self._root, {'op': 'active_release'})
+        if not reply.get('ok'):
+            raise RuntimeError(reply.get('message', 'could not query active release'))
+        return reply.get('release')
+
+    def publish_release(self, manifest, program, *, manifest_size, program_size, byte_limit):
+        """Publish one release generation and return its identifier.
+
+        ``manifest`` and ``program`` are binary streams with ``read(n)``;
+        they may return short reads, block, or raise ``OSError``.  The declared
+        sizes are validated up front and reserved in the pool before any
+        input is read.  On success the pair becomes the active release
+        together, and the return value is unique within this pool.
+        """
+        manifest_size = _release_size(manifest_size, 'manifest')
+        program_size = _release_size(program_size, 'program')
+        byte_limit = _release_limit(byte_limit)
+        # A ``str`` has no ``read``, and a text stream would hand back ``str``
+        # chunks; both are rejected here rather than deep inside the import.
+        if not callable(getattr(manifest, 'read', None)) or not callable(getattr(program, 'read', None)):
+            raise ValueError('release inputs must be binary streams with read(n)')
+        return _ReleaseImport(self, manifest, program, manifest_size, program_size,
+                              byte_limit).run()
+
     def submit(self, revisions, command, *, timeout=3):
         revisions = _pool_revisions(revisions)
         command = _pool_command(command)
@@ -243,7 +552,25 @@ class ProbePool:
         }
         reply = _rpc(self._root, message)
         if reply.get('ok'):
-            return ProbeHandle(self._root, reply['request'], message['token'])
+            return ProbeHandle(self._root, reply['request'], message['token'],
+                               reply.get('release'))
+        if reply.get('kind') == 'runtime':
+            raise RuntimeError(reply.get('message', 'pool rejected the request'))
+        raise ValueError(reply.get('message', 'pool rejected the request'))
+
+    def submit_release(self, revisions, *, timeout=3):
+        """Accept one localization bound to the release active right now."""
+        revisions = _pool_revisions(revisions)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError('probe timeout must be a positive number')
+        message = {
+            'op': 'submit_release', 'revisions': list(revisions), 'timeout': timeout,
+            'owner_pid': os.getpid(), 'token': uuid.uuid4().hex,
+        }
+        reply = _rpc(self._root, message)
+        if reply.get('ok'):
+            return ProbeHandle(self._root, reply['request'], message['token'],
+                               reply['release'])
         if reply.get('kind') == 'runtime':
             raise RuntimeError(reply.get('message', 'pool rejected the request'))
         raise ValueError(reply.get('message', 'pool rejected the request'))
@@ -252,10 +579,16 @@ class ProbePool:
 class ProbeHandle:
     """An independent handle for one accepted localization request."""
 
-    def __init__(self, root, request_id, token):
+    def __init__(self, root, request_id, token, generation=None):
         self._root = root
         self._request_id = request_id
         self._token = token
+        self._generation = generation
+
+    @property
+    def generation(self):
+        """The active release identifier when this request was accepted."""
+        return self._generation
 
     def __repr__(self):
         return f'ProbeHandle({self._request_id!r})'
@@ -362,12 +695,29 @@ class _Probe:
         self.abandoned = False
 
 
+def _atomic_bytes(path, data):
+    temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, path)
+
+
+def _atomic_text(path, text):
+    _atomic_bytes(path, text.encode('utf-8'))
+
+
 class _Request:
     __slots__ = ('id', 'token', 'revisions', 'command', 'timeout', 'owner_pid', 'cwd',
                  'observations', 'good', 'bad', 'awaiting', 'probe', 'pending',
-                 'cancelled', 'terminal', 'kind', 'message', 'finished_at', 'condition')
+                 'cancelled', 'terminal', 'kind', 'message', 'finished_at', 'condition',
+                 'release', 'source')
 
-    def __init__(self, request_id, token, revisions, command, timeout, owner_pid, cwd):
+    def __init__(self, request_id, token, revisions, command, timeout, owner_pid, cwd,
+                 release=None, generation=None):
         self.id = request_id
         self.token = token
         self.revisions = revisions
@@ -375,6 +725,8 @@ class _Request:
         self.timeout = timeout
         self.owner_pid = owner_pid
         self.cwd = cwd
+        self.release = release          # bound generation, or None for a legacy request
+        self.source = generation        # resolved payload directory of that generation
         self.observations = []
         self.good = 0
         self.bad = len(revisions) - 1
@@ -398,33 +750,299 @@ class _Broker:
         self.order = 0
         self.queue = deque()
         self.probes = []
+        self.generations = {item['ident']: item for item in self._load_generations()}
+        self.active = self._load_active()
+        if self.active not in self.generations:
+            self.active = None
+        self.limit = self._load_limit()
+        self.source = None
+        self.publishing = None
 
-    # -- request intake -----------------------------------------------------
+    # -- persisted release state -------------------------------------------
+
+    def _load_generations(self):
+        try:
+            data = json.loads((self.root / '.generations.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict) and isinstance(item.get('ident'), str)]
+
+    def _load_active(self):
+        try:
+            text = (self.root / '.active').read_text(encoding='utf-8').strip()
+        except OSError:
+            return None
+        return text or None
+
+    def _load_limit(self):
+        try:
+            return int((self.root / '.release-limit').read_text(encoding='ascii').strip())
+        except (OSError, ValueError):
+            return None
+
+    def persist(self, limit=None):
+        _atomic_text(self.root / '.active', (self.active or '') + '\n')
+        _atomic_text(self.root / '.generations.json',
+                     json.dumps([self.generations[ident] for ident in sorted(self.generations)],
+                                separators=(',', ':')))
+        if limit is not None:
+            _atomic_text(self.root / '.release-limit', f'{limit}\n')
+
+    def in_use(self, ident):
+        if ident is None:
+            return False
+        for request in self.requests.values():
+            if request.release == ident and not request.terminal:
+                return True
+        return False
+
+    def quota_usage(self):
+        """Stored payload bytes plus the still-unstored part of a reservation."""
+        total = _payload_bytes(self.root)
+        if self.publishing is not None:
+            total += max(0, int(self.publishing.get('inflight', 0)))
+        return total
+
+    def prune(self):
+        """Drop generations no unfinished request still needs."""
+        retired = []
+        for ident, generation in list(self.generations.items()):
+            if ident == self.active or self.in_use(ident):
+                continue
+            del self.generations[ident]
+            source = generation.get('source')
+            if isinstance(source, str):
+                shutil.rmtree(self.root / source, ignore_errors=True)
+            retired.append(ident)
+        if retired:
+            self.persist()
+
+    def source_dir(self):
+        """Return the directory that holds the active generation's payload."""
+        generation = self.generations.get(self.active)
+        if generation is None:
+            return None
+        source = generation.get('source')
+        if isinstance(source, str):
+            return str(self.root / source)
+        return None
+
+    # -- publishing --------------------------------------------------------
+
+    def _publish_start(self, message):
+        try:
+            manifest_size = _release_size(message.get('manifest_size'), 'manifest')
+            program_size = _release_size(message.get('program_size'), 'program')
+            byte_limit = _release_limit(message.get('byte_limit'))
+            token = message.get('token')
+            owner_pid = message.get('owner_pid')
+            if not isinstance(token, str) or not token:
+                raise ValueError('invalid publish token')
+            if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
+                raise ValueError('invalid owner pid')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        now = time.monotonic()
+        self.cleanup_publish()
+        self.cleanup_owners(now)
+        if self.publishing is not None:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'another release publish is in progress'}
+        # ``_release_limit`` already checks the 2 bytes..32 MiB range; here
+        # only the once-fixed value of this particular pool matters.
+        if self.limit is not None and byte_limit != self.limit:
+            return {'ok': False, 'kind': 'value',
+                    'message': f'pool release limit is fixed at {self.limit} bytes'}
+        self.prune()
+        needed = manifest_size + program_size
+        if self.quota_usage() + needed > byte_limit:
+            return {'ok': False, 'kind': 'storage',
+                    'message': 'pool release storage is full'}
+        source = 'gen-' + uuid.uuid4().hex
+        try:
+            os.mkdir(self.root / source, 0o700)
+        except OSError:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'could not allocate release storage'}
+        self.publishing = {'token': token, 'owner_pid': owner_pid,
+                           'started': now, 'manifest_size': manifest_size,
+                           'program_size': program_size, 'byte_limit': byte_limit,
+                           'inflight': manifest_size + program_size}
+        self.source = source
+        # The limit is fixed by the first successful publish, so keep track of
+        # a still-uninstalled attempt without writing it until it succeeds.
+        self.persist(limit=byte_limit if self.limit is None else None)
+        return {'ok': True, 'source': source}
+
+    def _publish_finish(self, message):
+        try:
+            self.cleanup_publish()
+            publishing = self._owned_publish(message.get('token'))
+            source = self.source
+            names = [message.get('manifest_name'), message.get('program_name')]
+            ident = message.get('ident')
+            if not isinstance(ident, str) or not ident:
+                raise ValueError('invalid release identifier')
+            if not all(isinstance(name, str) and name for name in names):
+                raise ValueError('invalid release payload names')
+            if any(name.startswith(('/', '.')) or '/' in name for name in names):
+                raise ValueError('invalid release payload names')
+            if source is None:
+                raise ValueError('release storage was reclaimed before install')
+            manifest = self.root / names[0]
+            program = self.root / names[1]
+            for path, expected in ((manifest, publishing['manifest_size']),
+                                   (program, publishing['program_size'])):
+                info = os.stat(path, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_size != expected:
+                    raise ValueError('release payload is incomplete')
+            manifest_bytes = manifest.read_bytes()
+            program_bytes = program.read_bytes()
+            canonical, parsed = _decode_manifest(manifest_bytes, publishing['manifest_size'])
+            _decode_program(program_bytes, publishing['program_size'])
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        except (OSError, KeyError) as error:
+            return {'ok': False, 'kind': 'value',
+                    'message': f'release payload could not be installed: {error}'}
+        target = self.root / source
+        try:
+            os.replace(manifest, target / 'revisions.json')
+            os.replace(program, target / 'probe.py')
+        except OSError as error:
+            return {'ok': False, 'kind': 'value',
+                    'message': f'release payload could not be installed: {error}'}
+        generation = {'ident': ident, 'source': source,
+                      'versions': sorted(parsed)}
+        self.generations[ident] = generation
+        self.active = ident
+        self.publishing = None
+        self.source = None
+        self.limit = publishing['byte_limit']
+        self.persist(limit=self.limit)
+        return {'ok': True, 'release': ident}
+
+    def _owned_publish(self, token):
+        publishing = self.publishing
+        if publishing is None or publishing.get('token') != token:
+            raise ValueError('unknown release publish')
+        return publishing
+
+    def _publish_abort(self, message):
+        token = message.get('token')
+        publishing = self.publishing
+        if publishing is None or publishing.get('token') != token:
+            return {'ok': True, 'owned': False}
+        source = self.source
+        self.publishing = None
+        self.source = None
+        if isinstance(source, str):
+            shutil.rmtree(self.root / source, ignore_errors=True)
+        self.persist()
+        return {'ok': True, 'owned': True}
+
+    def _publish_progress(self, message):
+        publishing = self.publishing
+        if publishing is None or publishing.get('token') != message.get('token'):
+            return {'ok': False, 'kind': 'value', 'message': 'unknown release publish'}
+        inflight = message.get('inflight')
+        if isinstance(inflight, bool) or not isinstance(inflight, int) or inflight < 0:
+            return {'ok': False, 'kind': 'value', 'message': 'invalid release progress'}
+        publishing['inflight'] = inflight
+        return {'ok': True}
+
+    def _active_release(self):
+        return {'ok': True, 'release': self.active}
+
+    def cleanup_publish(self):
+        publishing = self.publishing
+        if publishing is None:
+            return
+        info = _proc_info(publishing['owner_pid'], self.proc_root)
+        # A live publisher may legitimately pause inside a blocking ``read``;
+        # its reservation stays valid until that process disappears.
+        if _running_state(info):
+            return
+        source = self.source
+        self.publishing = None
+        self.source = None
+        if isinstance(source, str):
+            shutil.rmtree(self.root / source, ignore_errors=True)
+        self.persist()
+
+    # -- release command ---------------------------------------------------
 
     def handle(self, message):
         operation = message.get('op')
         if operation == 'submit':
             return self._submit(message)
+        if operation == 'submit_release':
+            return self._submit_release(message)
         if operation == 'cancel':
             return self._cancel(message)
+        if operation == 'publish_start':
+            return self._publish_start(message)
+        if operation == 'publish_finish':
+            return self._publish_finish(message)
+        if operation == 'publish_abort':
+            return self._publish_abort(message)
+        if operation == 'publish_progress':
+            return self._publish_progress(message)
+        if operation == 'active_release':
+            return self._active_release()
         if operation == 'result':
             raise AssertionError('result is handled by the server loop')
         return {'ok': False, 'kind': 'error', 'message': 'unknown pool operation'}
 
-    def _submit(self, message):
+    def _accept(self, message, release, source):
         try:
             revisions = _pool_revisions(message.get('revisions'))
-            command = _pool_command(message.get('command'))
             timeout = message.get('timeout')
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
                 raise ValueError('probe timeout must be a positive number')
             owner_pid = message.get('owner_pid')
-            cwd = message.get('cwd')
             token = message.get('token')
             if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
                 raise ValueError('invalid owner pid')
+            if not isinstance(token, str) or not token:
+                raise ValueError('invalid request token')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        if release is not None and source is None:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'release payload is no longer available'}
+        now = time.monotonic()
+        self.cleanup_owners(now)
+        live = sum(1 for req in self.requests.values() if not req.terminal)
+        if live >= _MAX_REQUESTS:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': f'pool already has {_MAX_REQUESTS} unfinished localizations'}
+        request_id = uuid.uuid4().hex
+        request = _Request(request_id, token, revisions, (), float(timeout), owner_pid,
+                           str(self.root), release, source)
+        self.requests[request_id] = request
+        self.order += 1
+        self.queue.append(request_id)
+        self.assign_waiters(now)
+        return {'ok': True, 'request': request_id,
+                'release': request.release}
+
+    def _submit(self, message):
+        try:
+            command = _pool_command(message.get('command'))
+            cwd = message.get('cwd')
             if not isinstance(cwd, str) or not os.path.isdir(cwd):
                 cwd = str(self.root)
+            owner_pid = message.get('owner_pid')
+            token = message.get('token')
+            revisions = _pool_revisions(message.get('revisions'))
+            timeout = message.get('timeout')
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise ValueError('probe timeout must be a positive number')
+            if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
+                raise ValueError('invalid owner pid')
             if not isinstance(token, str) or not token:
                 raise ValueError('invalid request token')
         except ValueError as error:
@@ -441,7 +1059,23 @@ class _Broker:
         self.order += 1
         self.queue.append(request_id)
         self.assign_waiters(now)
-        return {'ok': True, 'request': request_id}
+        return {'ok': True, 'request': request_id, 'release': request.release}
+
+    def _submit_release(self, message):
+        release = self.active
+        if release is None:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'pool has no active release'}
+        source = self.source_dir()
+        try:
+            revisions = _pool_revisions(message.get('revisions'))
+            versions = set(self.generations[release].get('versions', ()))
+            for revision in revisions:
+                if revision not in versions:
+                    raise ValueError(f'revision {revision!r} is not in the active release')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        return self._accept(message, release, source)
 
     def _lookup(self, message):
         request = self.requests.get(message.get('request'))
@@ -483,9 +1117,7 @@ class _Broker:
             reply['first_bad'] = request.revisions[request.bad]
         elif request.kind in ('inconclusive', 'cancelled'):
             reply['message'] = request.message
-        return reply
-
-    # -- scheduling ---------------------------------------------------------
+        return reply    # -- scheduling ---------------------------------------------------------
 
     def occupied(self):
         return len(self.probes)
@@ -519,9 +1151,14 @@ class _Broker:
 
     def launch(self, request, revision, now):
         index = request.revisions.index(revision)
+        args = self._launch_args(request, revision)
+        if args is None:
+            request.observations.append(Evidence(revision, 'launch error'))
+            self.dispatch(request, revision, 'launch error')
+            return
         try:
             process = subprocess.Popen(
-                [*request.command, revision], cwd=request.cwd,
+                args, cwd=request.cwd,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True, close_fds=True)
         except OSError:
@@ -531,6 +1168,20 @@ class _Broker:
         probe = _Probe(request, revision, index, process, now, now + request.timeout)
         request.probe = probe
         self.probes.append(probe)
+
+    def _launch_args(self, request, revision):
+        if request.release is None:
+            return [*request.command, revision]
+        return [sys.executable, '-B', '-c', self._release_script(request.source), revision]
+
+    @staticmethod
+    def _release_script(source):
+        program = str(Path(source) / 'probe.py')
+        manifest = str(Path(source) / 'revisions.json')
+        return ('import runpy, sys\n'
+                'revision = sys.argv[1]\n'
+                f"sys.argv = [{program!r}, {manifest!r}, revision]\n"
+                f"runpy.run_path({program!r}, run_name='__main__')\n")
 
     # -- probe lifecycle ----------------------------------------------------
 
@@ -649,11 +1300,14 @@ class _Broker:
         request.finished_at = time.monotonic()
         with request.condition:
             request.condition.notify_all()
+        self.prune()
 
     def finish_cancelled(self, request):
         self.finish(request, 'cancelled', 'localization cancelled')
 
     def cleanup_owners(self, now):
+        # A live owner (for example one parked in a ``publish_release`` read)
+        # keeps its accepted requests; a vanished owner is taken over promptly.
         for request in list(self.requests.values()):
             if request.terminal or request.cancelled:
                 continue
@@ -680,7 +1334,8 @@ class _Broker:
                 del self.requests[request_id]
 
     def has_work(self):
-        return bool(self.probes) or any(not req.terminal for req in self.requests.values())
+        return (bool(self.probes) or self.publishing is not None
+                or any(not req.terminal for req in self.requests.values()))
 
     def next_wakeup(self, now):
         wakeups = []
@@ -826,7 +1481,11 @@ class _Server:
                 deadline = None
             self.waiters.append((connection, message, deadline))
             return
-        reply = self.broker.handle(message)
+        try:
+            reply = self.broker.handle(message)
+        except Exception as error:  # noqa: BLE001 - keep the broker serving
+            reply = {'ok': False, 'kind': 'error',
+                     'message': f'pool operation failed: {error}'}
         self.reply(connection, reply)
 
     def flush_waiters(self, now):
