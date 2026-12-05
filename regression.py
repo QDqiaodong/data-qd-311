@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +35,18 @@ class Evidence:
 class Boundary:
     last_good: str
     first_bad: str
+    observations: tuple
+
+
+@dataclass(frozen=True)
+class Rollback:
+    """A retained configuration proven safe and better-ranked than every rival.
+
+    ``kept`` is the sorted tuple of change names the rollback keeps;
+    ``observations`` is the evidence the conclusion rests on, in launch order.
+    """
+
+    kept: tuple
     observations: tuple
 
 
@@ -159,6 +172,398 @@ def locate(revisions, command, *, timeout=3):
         else:
             bad = middle
     return Boundary(revisions[good], revisions[bad], tuple(observations))
+
+
+# ---------------------------------------------------------------------------
+# Dependency-closed rollback planning
+# ---------------------------------------------------------------------------
+
+_ROLLBACK_MAX_NAMES = 16
+_ROLLBACK_MAX_BUDGET = 128
+_ROLLBACK_MAX_EVIDENCE = 128
+_ROLLBACK_MAX_COST = 1000
+
+_ROLLBACK_PASS = 'pass'
+_ROLLBACK_FAIL = 'fail'
+
+
+def _config_revision(kept):
+    """Canonical config-JSON revision used as the probe's last argument."""
+    return json.dumps(sorted(kept), separators=(',', ':'))
+
+
+def _parse_config_revision(revision):
+    if not isinstance(revision, str):
+        raise ValueError('rollback Evidence revision must be a config JSON array')
+    try:
+        parsed = json.loads(revision)
+    except ValueError:
+        raise ValueError('rollback Evidence revision must be a config JSON array') from None
+    if (not isinstance(parsed, list)
+            or any(not isinstance(name, str) or not name for name in parsed)):
+        raise ValueError(
+            'rollback Evidence revision must be a JSON array of non-empty change names')
+    return tuple(sorted(parsed))
+
+
+def _normalize_deps(deps):
+    if isinstance(deps, (str, bytes)) or not isinstance(deps, Mapping):
+        raise ValueError('deps must map each change name to its direct prerequisite set')
+    raw = list(deps.items())
+    if not 1 <= len(raw) <= _ROLLBACK_MAX_NAMES:
+        raise ValueError('deps must contain between 1 and 16 non-empty change names')
+    normalized = {}
+    for name, prerequisites in raw:
+        if not isinstance(name, str) or not name:
+            raise ValueError('change names must be non-empty strings')
+        if name in normalized:
+            raise ValueError(f'duplicate change name {name!r} in deps')
+        if isinstance(prerequisites, (str, bytes, Mapping)):
+            raise ValueError(f'direct prerequisites of {name!r} must be a collection of names')
+        try:
+            prerequisite_set = set(prerequisites)
+        except TypeError:
+            raise ValueError(f'direct prerequisites of {name!r} must be a collection of names') from None
+        for prerequisite in prerequisite_set:
+            if not isinstance(prerequisite, str) or not prerequisite:
+                raise ValueError(f'prerequisite of {name!r} must be a non-empty string')
+        normalized[name] = prerequisite_set
+    names = tuple(sorted(normalized))
+    known = set(names)
+    for name, prerequisite_set in normalized.items():
+        unknown = prerequisite_set - known
+        if unknown:
+            raise ValueError(
+                f'dependency of {name!r} references unknown change {sorted(unknown)[0]!r}')
+    # Cycle detection over the direct-prerequisite edges.
+    state = {}
+
+    def visit(node):
+        if state.get(node) == 1:
+            raise ValueError(f'deps must be a DAG; dependency cycle passes through {node!r}')
+        if state.get(node) == 2:
+            return
+        state[node] = 1
+        for prerequisite in normalized[node]:
+            visit(prerequisite)
+        state[node] = 2
+
+    for name in names:
+        visit(name)
+    return names, normalized
+
+
+def _normalize_costs(costs, names):
+    if isinstance(costs, (str, bytes)) or not isinstance(costs, Mapping):
+        raise ValueError('costs must map every change name to a positive removal cost')
+    values = {}
+    for name in names:
+        if name not in costs:
+            raise ValueError(f'missing removal cost for change {name!r}')
+        value = costs[name]
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not 1 <= value <= _ROLLBACK_MAX_COST):
+            raise ValueError(
+                f'removal cost of {name!r} must be an integer between 1 and 1000')
+        values[name] = value
+    extra = set(costs) - set(names)
+    if extra:
+        raise ValueError(f'costs contains unknown change {sorted(extra)[0]!r}')
+    return values
+
+
+def _normalize_change_set(value, names, label):
+    if value is None:
+        return frozenset()
+    if isinstance(value, str):
+        items = (value,)
+    else:
+        try:
+            items = tuple(value)
+        except TypeError:
+            raise ValueError(f'{label} must be a collection of known change names') from None
+    known = set(names)
+    result = set()
+    for item in items:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f'{label} must contain only non-empty change name strings')
+        if item not in known:
+            raise ValueError(f'{label} references unknown change {item!r}')
+        result.add(item)
+    return frozenset(result)
+
+
+def _normalize_budget(budget):
+    if (isinstance(budget, bool) or not isinstance(budget, int)
+            or not 1 <= budget <= _ROLLBACK_MAX_BUDGET):
+        raise ValueError('budget must be an integer between 1 and 128')
+    return budget
+
+
+def _coerce_evidence(observations):
+    try:
+        items = tuple(observations)
+    except TypeError:
+        raise ValueError('observations must be an iterable of Evidence records') from None
+    evidence = []
+    for item in items:
+        if isinstance(item, Evidence):
+            evidence.append(item)
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            evidence.append(Evidence(item[0], item[1]))
+        else:
+            raise ValueError('rollback observations must be Evidence records')
+    if len(evidence) > _ROLLBACK_MAX_EVIDENCE:
+        raise ValueError(
+            f'rollback review accepts at most {_ROLLBACK_MAX_EVIDENCE} Evidence records')
+    return tuple(evidence)
+
+
+class _RollbackProblem:
+    """Normalised rollback problem with ranked configurations and proof rules."""
+
+    def __init__(self, deps, costs, required, excluded):
+        self.names, deps_normalized = _normalize_deps(deps)
+        self.names_set = frozenset(self.names)
+        self.costs = _normalize_costs(costs, self.names)
+        self.deps = deps_normalized
+        self.required = _normalize_change_set(required, self.names, 'required')
+        self.excluded = _normalize_change_set(excluded, self.names, 'excluded')
+        if self.required & self.excluded:
+            raise ValueError('required and excluded change sets must not overlap')
+        self._index = {name: index for index, name in enumerate(self.names)}
+        self.dep_masks = {
+            name: sum(1 << self._index[prerequisite]
+                      for prerequisite in deps_normalized[name])
+            for name in self.names
+        }
+        self.required_mask = self._mask(self.required)
+        self.excluded_mask = self._mask(self.excluded)
+        total_cost = sum(self.costs.values())
+        # Every dependency-closed configuration over all known changes.  The
+        # search may probe any of them for inference, even outside the
+        # required/excluded answer constraints.
+        self.all_closed = []
+        # Configurations that are valid rollback answers, ranked by the total
+        # cost of removing the changes not kept, then the sorted name tuple.
+        self.ranked = []
+        for mask in range(1 << len(self.names)):
+            if not self._is_closed(mask):
+                continue
+            kept = tuple(self.names[index] for index in range(len(self.names))
+                         if mask & (1 << index))
+            kept_cost = sum(self.costs[name] for name in kept)
+            rank_key = (total_cost - kept_cost, kept)
+            entry = (mask, kept, rank_key)
+            self.all_closed.append(entry)
+            if ((mask & self.required_mask) == self.required_mask
+                    and not (mask & self.excluded_mask)):
+                self.ranked.append((rank_key, mask, kept))
+        self.all_closed.sort(key=lambda entry: entry[2])
+        self.ranked.sort(key=lambda entry: entry[0])
+
+    def _mask(self, names):
+        return sum(1 << self._index[name] for name in names)
+
+    def mask_of(self, kept):
+        return self._mask(kept)
+
+    def _is_closed(self, mask):
+        for index, name in enumerate(self.names):
+            if (mask & (1 << index)) and (self.dep_masks[name] & ~mask):
+                return False
+        return True
+
+    def revision(self, kept):
+        return _config_revision(kept)
+
+    def masks_from_evidence(self, observations):
+        """Return (pass_masks, fail_masks) and validate every revision."""
+        pass_masks = []
+        fail_masks = []
+        for evidence in observations:
+            kept = _parse_config_revision(evidence.revision)
+            unknown = [name for name in kept if name not in self.names_set]
+            if unknown:
+                raise ValueError(
+                    f'Evidence revision references unknown change {unknown[0]!r}')
+            mask = self._mask(kept)
+            if evidence.result == _ROLLBACK_PASS:
+                pass_masks.append(mask)
+            elif evidence.result == _ROLLBACK_FAIL:
+                fail_masks.append(mask)
+            # Every other actual classification (exit codes, timeout, launch
+            # error, ...) is retained but has no inferential force.
+        return pass_masks, fail_masks
+
+    def analyse(self, observations):
+        """Return ``(Rollback or None, leader or None)``.
+
+        The leader is the best-ranked valid configuration not yet proven
+        unsafe.  A definitive answer exists exactly when that leader is also
+        proven safe (every better-ranked configuration was skipped as unsafe).
+        Contradictory monotone evidence raises ``ValueError``.
+        """
+        pass_masks, fail_masks = self.masks_from_evidence(observations)
+        # A pass at P proves every subset of P safe; a fail at F proves every
+        # superset of F unsafe.  The two closures collide iff F <= P.
+        for pass_mask in pass_masks:
+            for fail_mask in fail_masks:
+                if fail_mask & ~pass_mask == 0:
+                    raise ValueError(
+                        'contradictory rollback evidence: a passing configuration '
+                        'proves a failing one (or one of its subsets) safe')
+
+        def proven_safe(mask):
+            return any((mask & ~pass_mask) == 0 for pass_mask in pass_masks)
+
+        def proven_unsafe(mask):
+            return any((fail_mask & ~mask) == 0 for fail_mask in fail_masks)
+
+        leader = None
+        for _rank_key, mask, kept in self.ranked:
+            if proven_unsafe(mask):
+                continue
+            if proven_safe(mask):
+                return Rollback(kept, tuple(observations)), None
+            leader = (mask, kept)
+            break
+        return None, leader
+
+    def select_next(self, observations, tested_revisions):
+        """Choose the next untested configuration that can resolve the leader."""
+        _answer, leader = self.analyse(observations)
+        if leader is None:
+            return None
+        leader_mask, leader_kept = leader
+        leader_revision = self.revision(leader_kept)
+        if leader_revision not in tested_revisions:
+            # Ranked elimination: directly classify the best surviving rival.
+            return leader_kept
+        # The leader itself was already probed with a non-classifying result.
+        # A pass at the smallest untested closed superset proves it safe.
+        extensions = []
+        for mask, kept, rank_key in self.all_closed:
+            if ((leader_mask & ~mask) == 0
+                    and self.revision(kept) not in tested_revisions):
+                extensions.append((len(kept) - len(leader_kept), rank_key, kept))
+        if extensions:
+            extensions.sort(key=lambda item: (item[0], item[1]))
+            return extensions[0][2]
+        # Otherwise a fail at the largest untested closed subset rules the
+        # leader out through the superset rule.
+        subsets = []
+        for mask, kept, rank_key in self.all_closed:
+            if ((mask & ~leader_mask) == 0
+                    and self.revision(kept) not in tested_revisions):
+                subsets.append((-len(kept), rank_key, kept))
+        if subsets:
+            subsets.sort(key=lambda item: (item[0], item[1]))
+            return subsets[0][2]
+        return None
+
+
+def _normalize_seed(seed, problem):
+    if isinstance(seed, str):
+        try:
+            parsed = json.loads(seed)
+        except ValueError:
+            if seed in problem.names_set:
+                candidate = (seed,)
+            else:
+                raise ValueError(
+                    'seed must be a config JSON array or a collection of change names') from None
+        else:
+            if not isinstance(parsed, list):
+                raise ValueError('seed config must be a JSON array of change names')
+            candidate = tuple(parsed)
+    else:
+        try:
+            candidate = tuple(seed)
+        except TypeError:
+            raise ValueError('seed must be a config collection of change names') from None
+    if any(not isinstance(name, str) or not name for name in candidate):
+        raise ValueError('seed config must contain only non-empty change names')
+    if len(set(candidate)) != len(candidate):
+        raise ValueError('seed config must not repeat change names')
+    kept = tuple(sorted(candidate))
+    unknown = [name for name in kept if name not in problem.names_set]
+    if unknown:
+        raise ValueError(f'seed references unknown change {unknown[0]!r}')
+    mask = problem.mask_of(kept)
+    if not problem._is_closed(mask):
+        raise ValueError('seed config must be dependency-closed')
+    if (mask & problem.required_mask) != problem.required_mask:
+        raise ValueError('seed config must contain every required change')
+    if mask & problem.excluded_mask:
+        raise ValueError('seed config must avoid every excluded change')
+    return kept
+
+
+def plan_rollback(deps, costs, required, excluded, observations):
+    """Review one rollback localization from at most 128 ``Evidence`` records.
+
+    Returns the cheapest rank configuration whose safety is proven and whose
+    every better-ranked rival is ruled out.  Raises ``ValueError`` for invalid
+    or contradictory evidence and ``Inconclusive`` (a ``ValueError`` subclass)
+    when the evidence does not yet establish a rollback.
+    """
+    problem = _RollbackProblem(deps, costs, required, excluded)
+    evidence = _coerce_evidence(observations)
+    answer, _leader = problem.analyse(evidence)
+    if answer is not None:
+        return answer
+    raise Inconclusive(
+        'rollback is not provable from the available evidence', evidence)
+
+
+class _RollbackSearch:
+    """Broker-side state machine for one ``submit_rollback`` localization."""
+
+    def __init__(self, problem, seed, budget):
+        self.problem = problem
+        self.budget = budget
+        self.seed = seed
+        self.launches = 0
+        self.tested = set()
+        self.next_config = seed
+        self.terminal_kind = None
+        self.kept = None
+        self.message = None
+
+    def next_revision(self):
+        if self.next_config is None:
+            return None
+        return self.problem.revision(self.next_config)
+
+    def note_launch(self, revision):
+        # Every launch attempt counts against the budget, including launches
+        # that fail to spawn and probes that later time out.
+        self.launches += 1
+        self.tested.add(revision)
+        self.next_config = None
+
+    def advance(self, observations):
+        try:
+            answer, _leader = self.problem.analyse(observations)
+        except ValueError as error:
+            self.terminal_kind = 'contradiction'
+            self.message = str(error)
+            return
+        if answer is not None:
+            self.terminal_kind = 'rollback'
+            self.kept = answer.kept
+            return
+        if self.launches >= self.budget:
+            self.terminal_kind = 'inconclusive'
+            self.message = 'rollback budget exhausted before proof was complete'
+            return
+        following = self.problem.select_next(observations, self.tested)
+        if following is None:
+            self.terminal_kind = 'inconclusive'
+            self.message = 'no untested configuration can change the rollback conclusion'
+            return
+        self.next_config = following
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +980,49 @@ class ProbePool:
             raise RuntimeError(reply.get('message', 'pool rejected the request'))
         raise ValueError(reply.get('message', 'pool rejected the request'))
 
+    def submit_rollback(self, deps, costs, required, excluded, seed, command, *,
+                        budget, timeout=3):
+        """Locate the minimum-cost dependency-closed retained configuration.
+
+        The first probe is always ``seed``; each configuration is probed at
+        most once and every launch attempt (including failed launches and
+        timeouts) consumes one unit of ``budget`` (1–128).  The trusted
+        ``command`` is appended with the sorted config-JSON array as its last
+        argument; exit 0 is pass, exit 1 is fail and every other real
+        classification is kept without inferential force.
+
+        Invalid arguments raise ``ValueError`` before any probe starts.  The
+        returned handle uses the shared slot/FIFO machinery and its
+        ``result()`` returns :class:`Rollback`, or raises ``Inconclusive``
+        carrying the evidence gathered so far.
+        """
+        problem = _RollbackProblem(deps, costs, required, excluded)
+        seed_kept = _normalize_seed(seed, problem)
+        budget_value = _normalize_budget(budget)
+        command = _pool_command(command)
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or timeout <= 0):
+            raise ValueError('probe timeout must be a positive number')
+        message = {
+            'op': 'submit_rollback',
+            'deps': {name: sorted(problem.deps[name]) for name in problem.names},
+            'costs': {name: problem.costs[name] for name in problem.names},
+            'required': sorted(problem.required),
+            'excluded': sorted(problem.excluded),
+            'seed': list(seed_kept),
+            'budget': budget_value,
+            'command': list(command),
+            'timeout': timeout,
+            'owner_pid': os.getpid(), 'cwd': os.getcwd(),
+            'token': uuid.uuid4().hex,
+        }
+        reply = _rpc(self._root, message)
+        if reply.get('ok'):
+            return ProbeHandle(self._root, reply['request'], message['token'])
+        if reply.get('kind') == 'runtime':
+            raise RuntimeError(reply.get('message', 'pool rejected the rollback request'))
+        raise ValueError(reply.get('message', 'pool rejected the rollback request'))
+
 
 class ProbeHandle:
     """An independent handle for one accepted localization request."""
@@ -606,6 +1054,10 @@ class ProbeHandle:
         kind = reply.get('kind')
         if kind == 'boundary':
             return Boundary(reply['last_good'], reply['first_bad'], observations)
+        if kind == 'rollback':
+            return Rollback(tuple(reply.get('kept', ())), observations)
+        if kind == 'contradiction':
+            raise ValueError(reply.get('message', 'contradictory rollback evidence'))
         if kind == 'inconclusive':
             raise Inconclusive(reply['message'], observations)
         if kind == 'cancelled':
@@ -714,10 +1166,10 @@ class _Request:
     __slots__ = ('id', 'token', 'revisions', 'command', 'timeout', 'owner_pid', 'cwd',
                  'observations', 'good', 'bad', 'awaiting', 'probe', 'pending',
                  'cancelled', 'terminal', 'kind', 'message', 'finished_at', 'condition',
-                 'release', 'source')
+                 'release', 'source', 'rollback', 'kept')
 
     def __init__(self, request_id, token, revisions, command, timeout, owner_pid, cwd,
-                 release=None, generation=None):
+                 release=None, generation=None, rollback=None):
         self.id = request_id
         self.token = token
         self.revisions = revisions
@@ -739,6 +1191,8 @@ class _Request:
         self.message = None
         self.finished_at = None
         self.condition = threading.Condition()
+        self.rollback = rollback        # _RollbackSearch for rollback requests
+        self.kept = None                # delivered Rollback.kept for rollback requests
 
 
 class _Broker:
@@ -980,6 +1434,8 @@ class _Broker:
             return self._submit(message)
         if operation == 'submit_release':
             return self._submit_release(message)
+        if operation == 'submit_rollback':
+            return self._submit_rollback(message)
         if operation == 'cancel':
             return self._cancel(message)
         if operation == 'publish_start':
@@ -1077,6 +1533,44 @@ class _Broker:
             return {'ok': False, 'kind': 'value', 'message': str(error)}
         return self._accept(message, release, source)
 
+    def _submit_rollback(self, message):
+        try:
+            problem = _RollbackProblem(
+                message.get('deps'), message.get('costs'),
+                message.get('required', ()), message.get('excluded', ()))
+            seed = _normalize_seed(message.get('seed'), problem)
+            budget = _normalize_budget(message.get('budget'))
+            command = _pool_command(message.get('command'))
+            cwd = message.get('cwd')
+            if not isinstance(cwd, str) or not os.path.isdir(cwd):
+                cwd = str(self.root)
+            timeout = message.get('timeout')
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise ValueError('probe timeout must be a positive number')
+            owner_pid = message.get('owner_pid')
+            token = message.get('token')
+            if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
+                raise ValueError('invalid owner pid')
+            if not isinstance(token, str) or not token:
+                raise ValueError('invalid request token')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        now = time.monotonic()
+        self.cleanup_owners(now)
+        live = sum(1 for req in self.requests.values() if not req.terminal)
+        if live >= _MAX_REQUESTS:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': f'pool already has {_MAX_REQUESTS} unfinished localizations'}
+        request_id = uuid.uuid4().hex
+        search = _RollbackSearch(problem, seed, budget)
+        request = _Request(request_id, token, (), command, float(timeout), owner_pid, cwd,
+                           rollback=search)
+        self.requests[request_id] = request
+        self.order += 1
+        self.queue.append(request_id)
+        self.assign_waiters(now)
+        return {'ok': True, 'request': request_id, 'release': request.release}
+
     def _lookup(self, message):
         request = self.requests.get(message.get('request'))
         if request is None:
@@ -1115,7 +1609,9 @@ class _Broker:
         if request.kind == 'boundary':
             reply['last_good'] = request.revisions[request.good]
             reply['first_bad'] = request.revisions[request.bad]
-        elif request.kind in ('inconclusive', 'cancelled'):
+        elif request.kind == 'rollback':
+            reply['kept'] = list(request.kept or ())
+        elif request.kind in ('inconclusive', 'cancelled', 'contradiction'):
             reply['message'] = request.message
         return reply    # -- scheduling ---------------------------------------------------------
 
@@ -1134,13 +1630,18 @@ class _Broker:
             revision = self.next_revision(request)
             if revision is None:
                 request.pending = False
-                if request.awaiting == 'search' and request.bad - request.good <= 1:
+                if request.rollback is not None:
+                    self.finish(request, 'inconclusive',
+                                'rollback search has no next configuration')
+                elif request.awaiting == 'search' and request.bad - request.good <= 1:
                     self.finish(request, 'boundary')
                 continue
             request.pending = False
             self.launch(request, revision, now)
 
     def next_revision(self, request):
+        if request.rollback is not None:
+            return request.rollback.next_revision()
         if request.awaiting == 'left':
             return request.revisions[request.good]
         if request.awaiting == 'right':
@@ -1150,6 +1651,9 @@ class _Broker:
         return None
 
     def launch(self, request, revision, now):
+        if request.rollback is not None:
+            self.launch_rollback(request, revision, now)
+            return
         index = request.revisions.index(revision)
         args = self._launch_args(request, revision)
         if args is None:
@@ -1166,6 +1670,29 @@ class _Broker:
             self.dispatch(request, revision, 'launch error')
             return
         probe = _Probe(request, revision, index, process, now, now + request.timeout)
+        request.probe = probe
+        self.probes.append(probe)
+
+    def launch_rollback(self, request, revision, now):
+        # Count the attempt and mark the configuration used before spawning, so
+        # a launch failure or a timeout still consumes budget and the config is
+        # never probed a second time.
+        request.rollback.note_launch(revision)
+        args = self._launch_args(request, revision)
+        if args is None:
+            request.observations.append(Evidence(revision, 'launch error'))
+            self.dispatch(request, revision, 'launch error')
+            return
+        try:
+            process = subprocess.Popen(
+                args, cwd=request.cwd,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True)
+        except OSError:
+            request.observations.append(Evidence(revision, 'launch error'))
+            self.dispatch(request, revision, 'launch error')
+            return
+        probe = _Probe(request, revision, -1, process, now, now + request.timeout)
         request.probe = probe
         self.probes.append(probe)
 
@@ -1253,6 +1780,9 @@ class _Broker:
     def dispatch(self, request, revision, state):
         if request.terminal or request.cancelled:
             return
+        if request.rollback is not None:
+            self._dispatch_rollback(request, revision, state)
+            return
         if state not in ('pass', 'fail'):
             self.finish(request, 'inconclusive', 'probe did not classify revision')
             return
@@ -1287,6 +1817,22 @@ class _Broker:
             return
         request.pending = True
         self.queue.append(request.id)
+
+    def _dispatch_rollback(self, request, revision, state):
+        # The Evidence for this result was already appended to the request.
+        search = request.rollback
+        search.advance(request.observations)
+        terminal = search.terminal_kind
+        if terminal == 'rollback':
+            request.kept = search.kept
+            self.finish(request, 'rollback')
+        elif terminal == 'contradiction':
+            self.finish(request, 'contradiction', search.message)
+        elif terminal == 'inconclusive':
+            self.finish(request, 'inconclusive', search.message)
+        else:
+            request.pending = True
+            self.queue.append(request.id)
 
     # -- terminal states ----------------------------------------------------
 
