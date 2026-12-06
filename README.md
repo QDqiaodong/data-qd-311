@@ -42,6 +42,58 @@ already-cancelled request. At most 16 unfinished localizations are accepted.
 `python3 -B acceptance_pool.py child-release|sigkill|cancel` runs the
 real-process acceptance scenarios, including a helper that ignores `SIGTERM`.
 
+## Paired latency localization
+
+`measure_latency(source, samples, delta_us, max_slow, *, scratch)` reviews one
+trusted probe's ASCII timing stream. Each line is `R\t<id>\t<us>` (baseline) or
+`T\t<id>\t<us>` (trial); the ids are `0..samples-1` (1–65536), may arrive in any
+order, and the microseconds are uint32. The two sides are paired by id, and a
+sample is slow when `T - R > delta_us`; the measurement returns `pass` only when
+the slow count does not exceed `max_slow`. Duplicate ids, missing sides,
+out-of-range values, malformed lines or an incomplete trailing line all return
+`invalid_output` with `pairs` and `slow` set to `None`. `source.read(n)` may
+short-read or block (an empty read is EOF, an `OSError` propagates unchanged and
+reads stay at or below 32 KiB), and `scratch` must be an existing empty
+directory. The result also reports `peak_buffer_bytes` and
+`peak_scratch_bytes`; retained library memory stays under 768 KiB and the sample
+temp files in scratch total at most 1 MiB, and every temp file is removed when
+the measurement ends or fails. Booleans are not accepted as integers and bad
+arguments raise `ValueError`.
+
+`ProbePool.submit_latency(revisions, command, *, samples, delta_us, max_slow,
+budget, timeout=3)` runs the same comparison across an ordered revision series
+through the shared slots and FIFO. The trusted `command` receives the revision
+as its last argument and prints the timing stream on stdout. Only an exit 0 is
+judged by the latency rules: a non-zero exit is recorded `exit N`, while
+timeouts, launch failures and `invalid_output` are retained in probe order
+without inferential force. Each revision is attempted at most once and every
+launch (including failed ones) consumes one unit of `budget` (2..revision
+count); invalid arguments raise `ValueError` before any probe starts, and the
+request counts toward the ordinary pool's 16 unfinished localizations. A slot is
+released only after the whole process group — including descendants still
+holding the stdout pipe — is reaped, and a latency probe that stops writing does
+not block ordinary `submit` requests from using the other slots.
+
+The decision rule is monotone pass-to-fail. The left endpoint is probed first,
+then the right; without an established pass then fail the run is
+`inconclusive` with both bounds `None`. With a bracket, the next probe is the
+untested revision closest to the midpoint of the proven interval (the earlier
+revision wins an exact tie). Neutral results never serve as a boundary and never
+stop the search while budget and testable revisions remain. `result()` returns
+`status`, `last_good`, `first_bad` and `observations`; an adjacent proven pair is
+`located`, otherwise exhausting the budget or the testable interval is
+`inconclusive` while still reporting the narrowest proven interval. Each
+observation exposes `revision` plus the measurement fields, with `pairs` and
+`slow` set to `None` when no trustworthy measurement exists.
+
+`python3 -B acceptance_latency.py latency|slot-sharing` runs the real-process
+scenarios: a full r1–r5 localization, an invalid duplicate-id stream retained
+while the search continues past it, a later pass that bypasses the invalid
+revision, reordered short-read pairing with the resource bounds, and a stalled
+latency probe sharing the pool with an ordinary `submit` while a
+stdout-holding descendant keeps its slot until the group is cleared.
+
+
 ## Published releases
 
 `publish_release(manifest, program, *, manifest_size, program_size, byte_limit)`

@@ -12,8 +12,10 @@ from tempfile import TemporaryDirectory
 
 from demo import exercise
 from regression import (BenchUnavailable, Cancelled, DurableHandle, Evidence,
-                        Inconclusive, ProbePool, ProbeHandle, ReleaseGateDenied,
-                        ReleaseStorageFull, Rollback, locate, plan_rollback)
+                        Inconclusive, LatencyBoundary, LatencyObservation,
+                        LatencyResult, ProbePool, ProbeHandle, ReleaseGateDenied,
+                        ReleaseStorageFull, Rollback, locate, measure_latency,
+                        plan_rollback)
 
 
 class RegressionTests(unittest.TestCase):
@@ -975,3 +977,427 @@ class DurableLocalizationTests(unittest.TestCase):
         self.assertEqual(caller.returncode, 0, caller.stderr)
         boundary = self.pool.open_durable('owner-gone').result(40)
         self.assertEqual((boundary.last_good, boundary.first_bad), ('r2', 'r3'))
+
+
+# ---------------------------------------------------------------------------
+# Paired latency streams: pure parsing
+# ---------------------------------------------------------------------------
+
+
+class SlowStream:
+    """Binary stream that hands back at most ``piece`` bytes per read."""
+
+    def __init__(self, data, piece=1):
+        self.data = bytearray(data)
+        self.piece = piece
+
+    def read(self, count):
+        self.assert_max_read(count)
+        take = min(count, self.piece, len(self.data))
+        chunk = bytes(self.data[:take])
+        del self.data[:take]
+        return chunk
+
+    def assert_max_read(self, count):
+        if count > 32 * 1024:
+            raise AssertionError(f'source read size {count} exceeds 32 KiB')
+
+
+def latency_lines(lines):
+    return b''.join(line + b'\n' for line in lines)
+
+
+class MeasureLatencyTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = TemporaryDirectory()
+        self.scratch = Path(self._temp.name) / 'scratch'
+        self.scratch.mkdir()
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def test_aligned_pass_and_fail_with_short_reads_and_reordering(self):
+        lines = []
+        for i in range(10):
+            lines.append(f'T\t{i}\t200'.encode())
+            lines.append(f'R\t{i}\t100'.encode())
+        result = measure_latency(SlowStream(latency_lines(lines), 3),
+                                 10, 100, 0, scratch=self.scratch)
+        self.assertIsInstance(result, LatencyResult)
+        self.assertEqual(result.result, 'pass')
+        self.assertEqual((result.pairs, result.slow), (10, 0))
+        self.assertEqual(os.listdir(self.scratch), [])
+
+        # T-R == delta is not slow (the comparison is strict).
+        result = measure_latency(io.BytesIO(b'R\t0\t100\nT\t0\t200\n'),
+                                 1, 100, 0, scratch=self.scratch)
+        self.assertEqual(result.result, 'pass')
+        self.assertEqual(result.slow, 0)
+
+        # T-R exceeds delta on every pair; one slow over max_slow fails.
+        lines = [b'R\t0\t100', b'T\t0\t201']
+        result = measure_latency(SlowStream(latency_lines(lines), 2),
+                                 1, 100, 0, scratch=self.scratch)
+        self.assertEqual(result.result, 'fail')
+        self.assertEqual((result.pairs, result.slow), (1, 1))
+        self.assertEqual(os.listdir(self.scratch), [])
+
+    def test_invalid_output_forms_have_none_counters(self):
+        bad_streams = [
+            b'R\t0\t100\nR\t0\t101\nT\t0\t200\n',          # duplicate id
+            b'R\t0\t100\nR\t1\t100\nT\t0\t200\n',          # missing side
+            b'X\t0\t100\n',                                  # bad kind
+            b'R\t0\n',                                       # too few fields
+            b'R\t00\t100\n',                                 # leading zero
+            b'R\t-1\t100\n',                                 # negative id
+            b'R\t0\t4294967296\n',                           # usec over uint32
+            b'R\t0\tabc\n',                                  # non-numeric usec
+            b'R 0 100\n',                                    # spaces instead of tabs
+            b'\n',                                           # empty line
+            b'R\t100000\t1\n',                               # id out of range
+            b'R\t0\t12345678901\n',                          # too many usec digits
+        ]
+        for stream in bad_streams:
+            result = measure_latency(io.BytesIO(stream), 1, 100, 0,
+                                     scratch=self.scratch)
+            self.assertEqual(result.result, 'invalid_output', stream)
+            self.assertIsNone(result.pairs)
+            self.assertIsNone(result.slow)
+        # Incomplete trailing line and empty stream.
+        result = measure_latency(io.BytesIO(b'R\t0\t100\nT\t0\t20'), 1, 100, 0,
+                                 scratch=self.scratch)
+        self.assertEqual(result.result, 'invalid_output')
+        self.assertEqual(measure_latency(io.BytesIO(b''), 1, 100, 0,
+                                         scratch=self.scratch).result,
+                         'invalid_output')
+        self.assertEqual(os.listdir(self.scratch), [])
+
+    def test_uint32_boundaries_and_resource_caps(self):
+        lines = [b'R\t0\t0', f'T\t0\t{2**32 - 1}'.encode()]
+        result = measure_latency(io.BytesIO(latency_lines(lines)), 1, 0, 0,
+                                 scratch=self.scratch)
+        self.assertEqual(result.result, 'fail')
+        self.assertEqual(result.slow, 1)
+
+        samples = 65536
+        lines = [f'T\t{i}\t200'.encode() for i in range(samples)]
+        lines += [f'R\t{i}\t100'.encode() for i in range(samples)]
+        result = measure_latency(SlowStream(latency_lines(lines), 7), samples,
+                                 100, 0, scratch=self.scratch)
+        self.assertEqual(result.result, 'pass')
+        self.assertEqual((result.pairs, result.slow), (samples, 0))
+        self.assertLessEqual(result.peak_buffer_bytes, 768 * 1024)
+        self.assertLessEqual(result.peak_scratch_bytes, 1024 * 1024)
+        self.assertEqual(os.listdir(self.scratch), [])
+
+    def test_validation_and_scratch_requirements(self):
+        valid = dict(samples=4, delta_us=10, max_slow=1)
+        for name, value in (('samples', 0), ('samples', 65537), ('samples', True),
+                            ('delta_us', 2**32), ('delta_us', -1),
+                            ('max_slow', 5), ('max_slow', True)):
+            kwargs = dict(valid)
+            kwargs[name] = value
+            with self.assertRaises(ValueError):
+                measure_latency(io.BytesIO(b''), scratch=self.scratch, **kwargs)
+        # scratch must be an existing, empty directory.
+        file_path = Path(self._temp.name) / 'afile'
+        file_path.write_text('x')
+        with self.assertRaises(ValueError):
+            measure_latency(io.BytesIO(b''), 1, 0, 0, scratch=file_path)
+        missing = Path(self._temp.name) / 'missing'
+        with self.assertRaises(ValueError):
+            measure_latency(io.BytesIO(b''), 1, 0, 0, scratch=missing)
+        nonempty = Path(self._temp.name) / 'nonempty'
+        nonempty.mkdir()
+        (nonempty / 'leftover').write_text('x')
+        with self.assertRaises(ValueError):
+            measure_latency(io.BytesIO(b''), 1, 0, 0, scratch=nonempty)
+
+    def test_oserror_propagates_and_cleans_temp_files(self):
+        class FailingSource:
+            def read(self, count):
+                raise OSError('boom')
+
+        with self.assertRaises(OSError) as caught:
+            measure_latency(FailingSource(), 1, 0, 0, scratch=self.scratch)
+        self.assertEqual(str(caught.exception), 'boom')
+        self.assertEqual(os.listdir(self.scratch), [])
+
+
+# ---------------------------------------------------------------------------
+# Latency localization through the real shared pool
+# ---------------------------------------------------------------------------
+
+LATENCY_PROBE_SOURCE = r'''
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+revision = sys.argv[-1]
+root = Path(os.environ["LATENCY_TEST_ROOT"])
+config = json.loads((root / "latency-config.json").read_text())
+samples = config["samples"]
+mode = config["modes"].get(revision, "pass")
+
+
+def emit(kind, index, value):
+    sys.stdout.write(f"{kind}\t{index}\t{value}\n")
+
+
+def stream(swap=False):
+    for i in range(samples):
+        emit("R", i, 100)
+    for i in range(samples):
+        if swap:
+            emit("T", (i + 1) % samples, 250)
+        else:
+            emit("T", i, 200)
+    sys.stdout.flush()
+
+
+if mode == "stall":
+    (root / "latency-stall.ready").write_text("ready")
+    deadline = time.monotonic() + 30
+    while not (root / "latency-stall.release").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    stream()
+    raise SystemExit(0)
+
+if mode == "duplicate":
+    for i in range(samples):
+        emit("R", i, 100)
+    for i in range(samples):
+        emit("T", i, 200)
+    emit("T", 0, 200)
+    sys.stdout.flush()
+    raise SystemExit(0)
+
+if mode == "exit2":
+    sys.stdout.write("not a timing stream")
+    sys.stdout.flush()
+    raise SystemExit(2)
+
+if mode == "holds_stdout":
+    pid = os.fork()
+    if pid == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        (root / "latency-child.pid").write_text(str(os.getpid()))
+        deadline = time.monotonic() + 30
+        while not (root / "latency-child.kill").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os._exit(0)
+    stream()
+    sys.stdout.flush()
+    time.sleep(0.4)
+    os._exit(0)
+
+stream(swap=(mode == "swap"))
+raise SystemExit(0)
+'''
+
+LATENCY_REVISIONS = ('r1', 'r2', 'r3', 'r4', 'r5')
+
+
+class LatencyPoolTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = TemporaryDirectory()
+        self.root = Path(self._temp.name)
+        os.environ['LATENCY_TEST_ROOT'] = str(self.root)
+        self.probe = self.root / 'latency_probe.py'
+        self.probe.write_text(LATENCY_PROBE_SOURCE)
+        self.command = [sys.executable, '-B', str(self.probe)]
+
+    def tearDown(self):
+        subprocess.run(['pkill', '-f', 'regression.py --broker'],
+                       capture_output=True)
+        self._temp.cleanup()
+
+    def configure(self, modes, samples=8):
+        (self.root / 'latency-config.json').write_text(json.dumps(
+            {'samples': samples, 'modes': modes}))
+
+    def submit(self, pool, budget=5, samples=8):
+        return pool.submit_latency(LATENCY_REVISIONS, self.command, samples=samples,
+                                   delta_us=100, max_slow=0, budget=budget, timeout=15)
+
+    def test_full_data_locates_r2_r3(self):
+        self.configure({'r1': 'pass', 'r2': 'pass', 'r3': 'swap',
+                        'r4': 'swap', 'r5': 'swap'})
+        result = self.submit(ProbePool(self.root / 'pool', 2)).result(60)
+        self.assertIsInstance(result, LatencyBoundary)
+        self.assertEqual(result.status, 'located')
+        self.assertEqual((result.last_good, result.first_bad), ('r2', 'r3'))
+        self.assertEqual([o.revision for o in result.observations],
+                         ['r1', 'r5', 'r3', 'r2'])
+        for observation in result.observations:
+            self.assertEqual(observation.pairs, 8)
+            self.assertIsNotNone(observation.slow)
+            self.assertLessEqual(observation.peak_buffer_bytes, 768 * 1024)
+            self.assertLessEqual(observation.peak_scratch_bytes, 1024 * 1024)
+        self.assertEqual(list((self.root / 'pool').glob('latency-*')), [])
+
+    def test_invalid_evidence_is_kept_and_does_not_stop_the_search(self):
+        self.configure({'r1': 'pass', 'r2': 'pass', 'r3': 'duplicate',
+                        'r4': 'swap', 'r5': 'swap'})
+        result = self.submit(ProbePool(self.root / 'pool', 2)).result(60)
+        by_rev = {o.revision: o for o in result.observations}
+        self.assertEqual(by_rev['r3'].result, 'invalid_output')
+        self.assertIsNone(by_rev['r3'].pairs)
+        self.assertIsNone(by_rev['r3'].slow)
+        self.assertEqual(result.status, 'inconclusive')
+        self.assertEqual((result.last_good, result.first_bad), ('r2', 'r4'))
+        order = [o.revision for o in result.observations]
+        self.assertLess(order.index('r3'), order.index('r4'))
+
+    def test_later_pass_bypasses_invalid_revision_to_locate(self):
+        self.configure({'r1': 'pass', 'r2': 'pass', 'r3': 'duplicate',
+                        'r4': 'pass', 'r5': 'swap'})
+        result = self.submit(ProbePool(self.root / 'pool', 2)).result(60)
+        self.assertEqual(result.status, 'located')
+        self.assertEqual((result.last_good, result.first_bad), ('r4', 'r5'))
+        by_rev = {o.revision: o for o in result.observations}
+        self.assertEqual(by_rev['r3'].result, 'invalid_output')
+        self.assertEqual(list((self.root / 'pool').glob('latency-*')), [])
+
+    def test_nonzero_exit_is_neutral_and_inconclusive_keeps_interval(self):
+        self.configure({'r1': 'pass', 'r2': 'pass', 'r3': 'exit2',
+                        'r4': 'swap', 'r5': 'swap'})
+        result = self.submit(ProbePool(self.root / 'pool', 2)).result(60)
+        by_rev = {o.revision: o for o in result.observations}
+        self.assertEqual(by_rev['r3'].result, 'exit 2')
+        self.assertIsNone(by_rev['r3'].pairs)
+        self.assertEqual(result.status, 'inconclusive')
+        self.assertEqual((result.last_good, result.first_bad), ('r2', 'r4'))
+
+    def test_no_bracket_returns_none_bounds(self):
+        self.configure({'r1': 'pass', 'r2': 'pass', 'r3': 'pass',
+                        'r4': 'pass', 'r5': 'pass'})
+        result = self.submit(ProbePool(self.root / 'pool', 1)).result(60)
+        self.assertEqual(result.status, 'inconclusive')
+        self.assertIsNone(result.last_good)
+        self.assertIsNone(result.first_bad)
+
+    def test_timeout_is_neutral_and_frees_the_single_slot(self):
+        self.configure({'r1': 'stall', 'r2': 'pass', 'r3': 'pass',
+                        'r4': 'pass', 'r5': 'pass'})
+        pool = ProbePool(self.root / 'pool', 1)
+        handle = pool.submit_latency(
+            LATENCY_REVISIONS, self.command, samples=8, delta_us=100,
+            max_slow=0, budget=3, timeout=1)
+        result = handle.result(30)
+        self.assertEqual(result.observations[0].result, 'timeout')
+        self.assertIsNone(result.observations[0].pairs)
+        (self.root / 'latency-stall.release').write_text('go')
+        ordinary = self.root / 'ordinary.py'
+        ordinary.write_text('import sys\n'
+                            'raise SystemExit(0 if sys.argv[-1] == "a" else 1)\n')
+        boundary = pool.submit(
+            ('a', 'b'), [sys.executable, '-B', str(ordinary)]).result(20)
+        self.assertEqual((boundary.last_good, boundary.first_bad), ('a', 'b'))
+
+    def test_launch_errors_consume_budget_and_are_retained(self):
+        pool = ProbePool(self.root / 'pool', 1)
+        handle = pool.submit_latency(
+            ('r1', 'r2', 'r3'), [str(self.root / 'no-such-binary-xyz')],
+            samples=4, delta_us=100, max_slow=0, budget=3, timeout=5)
+        result = handle.result(30)
+        self.assertEqual([o.result for o in result.observations],
+                         ['launch error', 'launch error', 'launch error'])
+        self.assertTrue(all(o.pairs is None for o in result.observations))
+        self.assertEqual(result.status, 'inconclusive')
+        self.assertIsNone(result.last_good)
+
+    def test_stalled_latency_probe_shares_pool_with_ordinary_submit(self):
+        self.configure({'r1': 'stall', 'r2': 'pass', 'r3': 'pass'})
+        pool = ProbePool(self.root / 'pool', 2)
+        latency_handle = pool.submit_latency(
+            ('r1', 'r2', 'r3'), self.command, samples=8, delta_us=100,
+            max_slow=0, budget=3, timeout=20)
+        wait_for(self.root / 'latency-stall.ready')
+        time.sleep(0.3)
+        ordinary = self.root / 'ordinary.py'
+        ordinary.write_text('import sys\n'
+                            'raise SystemExit(0 if sys.argv[-1] == "a" else 1)\n')
+        boundary = pool.submit(
+            ('a', 'b'), [sys.executable, '-B', str(ordinary)]).result(20)
+        self.assertEqual((boundary.last_good, boundary.first_bad), ('a', 'b'))
+        (self.root / 'latency-stall.release').write_text('go')
+        latency_handle.result(30)
+
+    def test_descendant_holding_stdout_delays_slot_release_until_group_clear(self):
+        self.configure({'r1': 'holds_stdout', 'r2': 'pass', 'r3': 'pass'})
+        pool = ProbePool(self.root / 'pool', 1)
+        handle = pool.submit_latency(
+            ('r1', 'r2', 'r3'), self.command, samples=8, delta_us=100,
+            max_slow=0, budget=3, timeout=15)
+        wait_for(self.root / 'latency-child.pid')
+        child_pid = int((self.root / 'latency-child.pid').read_text())
+        time.sleep(0.3)
+        os.kill(child_pid, 0)  # still alive: slot must not have been released
+        (self.root / 'latency-child.kill').write_text('now')
+        result = handle.result(30)
+        self.assertEqual(result.observations[0].result, 'pass')
+
+    def test_upper_bound_samples_over_unrereadable_short_reads(self):
+        # The full 65536-sample reordered pairing and resource caps are checked
+        # directly against measure_latency in MeasureLatencyTests (no pipe
+        # throughput dependency).  Here the same parser runs through the real
+        # broker over a non-rereadable, reordered pipe at a size that stays
+        # quick regardless of host pipe throughput.
+        samples = 4096
+        self.configure({'r1': 'pass', 'r2': 'pass', 'r3': 'pass'}, samples=samples)
+        pool = ProbePool(self.root / 'pool', 1)
+        handle = pool.submit_latency(
+            ('r1', 'r2', 'r3'), self.command, samples=samples, delta_us=100,
+            max_slow=0, budget=2, timeout=30)
+        result = handle.result(60)
+        first = result.observations[0]
+        self.assertEqual(first.result, 'pass')
+        self.assertEqual(first.pairs, samples)
+        self.assertEqual(first.slow, 0)
+        self.assertLessEqual(first.peak_buffer_bytes, 768 * 1024)
+        self.assertLessEqual(first.peak_scratch_bytes, 1024 * 1024)
+        self.assertEqual(list((self.root / 'pool').glob('latency-*')), [])
+
+    def test_cancel_terminates_a_running_latency_probe(self):
+        self.configure({'r1': 'stall', 'r2': 'pass', 'r3': 'pass'})
+        pool = ProbePool(self.root / 'pool', 1)
+        handle = pool.submit_latency(
+            ('r1', 'r2', 'r3'), self.command, samples=8, delta_us=100,
+            max_slow=0, budget=3, timeout=20)
+        wait_for(self.root / 'latency-stall.ready')
+        self.assertTrue(handle.cancel())
+        self.assertFalse(handle.cancel())
+        with self.assertRaises(Cancelled):
+            handle.result(20)
+        (self.root / 'latency-stall.release').write_text('go')
+
+    def test_invalid_arguments_start_no_probe(self):
+        pool = ProbePool(self.root / 'pool', 1)
+        bad_calls = [
+            lambda: pool.submit_latency(('only',), self.command, samples=4,
+                                        delta_us=0, max_slow=0, budget=2),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, self.command, samples=0,
+                                        delta_us=0, max_slow=0, budget=2),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, self.command, samples=4,
+                                        delta_us=2**32, max_slow=0, budget=2),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, self.command, samples=4,
+                                        delta_us=0, max_slow=5, budget=2),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, self.command, samples=4,
+                                        delta_us=0, max_slow=0, budget=1),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, self.command, samples=4,
+                                        delta_us=0, max_slow=0, budget=6),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, self.command, samples=True,
+                                        delta_us=0, max_slow=0, budget=2),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, self.command, samples=4,
+                                        delta_us=0, max_slow=0, budget=2, timeout=0),
+            lambda: pool.submit_latency(LATENCY_REVISIONS, ['x'] * 33, samples=4,
+                                        delta_us=0, max_slow=0, budget=2),
+        ]
+        for call in bad_calls:
+            with self.assertRaises(ValueError):
+                call()
+        self.assertFalse((self.root / 'latency-stall.ready').exists())

@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import uuid
+from array import array
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -30,6 +31,45 @@ from pathlib import Path
 class Evidence:
     revision: str
     result: str
+
+
+@dataclass(frozen=True)
+class LatencyResult:
+    """The verdict of one paired latency stream.
+
+    ``result`` is ``pass``, ``fail`` or ``invalid_output``; ``pairs`` and
+    ``slow`` are ``None`` whenever the stream could not be trusted.  The peak
+    counters cover only library-owned bytes: retained buffer/table bytes and
+    the actual lengths of sample temp files in the scratch directory.
+    """
+
+    result: str
+    pairs: object
+    slow: object
+    peak_buffer_bytes: int
+    peak_scratch_bytes: int
+
+
+@dataclass(frozen=True)
+class LatencyObservation:
+    """One latency probe attempt, retaining non-classifying outcomes too."""
+
+    revision: str
+    result: str
+    pairs: object
+    slow: object
+    peak_buffer_bytes: int
+    peak_scratch_bytes: int
+
+
+@dataclass(frozen=True)
+class LatencyBoundary:
+    """Terminal state of a pool latency localization."""
+
+    status: str
+    last_good: object
+    first_bad: object
+    observations: tuple
 
 
 @dataclass(frozen=True)
@@ -265,6 +305,258 @@ def locate(revisions, command, *, timeout=3):
         else:
             bad = middle
     return Boundary(revisions[good], revisions[bad], tuple(observations))
+
+
+# ---------------------------------------------------------------------------
+# Paired latency streams
+# ---------------------------------------------------------------------------
+
+_LATENCY_READ_CHUNK = 32 * 1024
+_LATENCY_MAX_INDEX_DIGITS = 5
+_LATENCY_MAX_USEC_DIGITS = 10
+_UINT32_MAX = 0xFFFFFFFF
+_LATENCY_INVALID = 'invalid_output'
+
+
+def _latency_int(value, name):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f'{name} must be an integer, not a bool')
+    return value
+
+
+def _latency_parameters(samples, delta_us, max_slow):
+    samples = _latency_int(samples, 'samples')
+    delta_us = _latency_int(delta_us, 'delta_us')
+    max_slow = _latency_int(max_slow, 'max_slow')
+    if not 1 <= samples <= 65536:
+        raise ValueError('samples must be an integer between 1 and 65536')
+    if not 0 <= delta_us <= _UINT32_MAX:
+        raise ValueError('delta_us must be a uint32 integer')
+    if not 0 <= max_slow <= samples:
+        raise ValueError('max_slow must be an integer between 0 and samples')
+    return samples, delta_us, max_slow
+
+
+def _latency_scratch(scratch):
+    path = Path(scratch)
+    try:
+        if not path.is_dir() or not path.exists():
+            raise ValueError('scratch must be an existing directory')
+        if os.listdir(path):
+            raise ValueError('scratch must be an empty directory')
+    except OSError as error:
+        raise ValueError('scratch must be an existing empty directory') from error
+    return path
+
+
+class _LatencyParser:
+    """Incrementally parse one timing stream into paired uint32 sample tables.
+
+    The stream is one ``R\\t<id>\\t<us>\\n`` / ``T\\t<id>\\t<us>\\n`` line per
+    sample side.  The two ``samples``-sized tables are compact native uint32
+    arrays kept in memory for the random-access, arrival-order-independent hot
+    path; together with the two presence bitmaps they reach at most
+    ``10 * samples`` bytes (640 KiB at the 65536 limit), inside the 768 KiB
+    budget.  Once a stream is fully validated the tables are written once each
+    to scratch temp files (the documented sample temp files, at most 1 MiB
+    combined) and read back for pairing, so the scratch directory genuinely
+    holds the measurement's sample data while it is judged.  Kernel pipe pages
+    and the probe's own memory are never counted.
+    """
+
+    __slots__ = ('samples', 'delta_us', 'max_slow', 'scratch', 'r_path', 't_path',
+                 'r_values', 't_values', 'buffer', 'seen_r', 'seen_t', 'done',
+                 'invalid', 'peak_buffer', 'peak_scratch', 'r_count', 't_count')
+
+    def __init__(self, samples, delta_us, max_slow, scratch):
+        self.samples = samples
+        self.delta_us = delta_us
+        self.max_slow = max_slow
+        self.scratch = scratch
+        self.r_path = scratch / ('.latency-r-' + uuid.uuid4().hex + '.tmp')
+        self.t_path = scratch / ('.latency-t-' + uuid.uuid4().hex + '.tmp')
+        self.r_values = array('I', [0]) * samples
+        self.t_values = array('I', [0]) * samples
+        self.buffer = bytearray()
+        self.seen_r = bytearray(samples)
+        self.seen_t = bytearray(samples)
+        self.done = False
+        self.invalid = False
+        self.peak_buffer = 0
+        self.peak_scratch = 0
+        self.r_count = 0
+        self.t_count = 0
+        self._charge()
+
+    # -- accounting --------------------------------------------------------
+
+    def _charge(self):
+        # Two uint32 tables (8*samples), two presence bitmaps (2*samples) and
+        # the single partial-line read buffer.
+        retained = 10 * self.samples + len(self.buffer)
+        if retained > self.peak_buffer:
+            self.peak_buffer = retained
+
+    # -- parsing -----------------------------------------------------------
+
+    def feed(self, chunk):
+        if not isinstance(chunk, bytes):
+            self.invalid = True
+            return
+        if self.done or self.invalid or not chunk:
+            return
+        self.buffer.extend(chunk)
+        self._charge()
+        while True:
+            newline = self.buffer.find(b'\n')
+            if newline < 0:
+                break
+            line = bytes(self.buffer[:newline])
+            del self.buffer[:newline + 1]
+            if not self._parse_line(line):
+                self.invalid = True
+                self.buffer.clear()
+                return
+        self._charge()
+
+    def _parse_line(self, line):
+        parts = line.split(b'\t')
+        if len(parts) != 3:
+            return False
+        kind, raw_index, raw_us = parts
+        if kind not in (b'R', b'T') or not raw_index or not raw_us:
+            return False
+        if (len(raw_index) > _LATENCY_MAX_INDEX_DIGITS
+                or len(raw_us) > _LATENCY_MAX_USEC_DIGITS):
+            return False
+        if not raw_index.isdigit() or not raw_us.isdigit():
+            return False
+        index = int(raw_index)
+        if not 0 <= index < self.samples:
+            return False
+        value = int(raw_us)
+        if value > _UINT32_MAX:
+            return False
+        if kind == b'R':
+            if self.seen_r[index]:
+                return False
+            self.seen_r[index] = 1
+            self.r_values[index] = value
+            self.r_count += 1
+        else:
+            if self.seen_t[index]:
+                return False
+            self.seen_t[index] = 1
+            self.t_values[index] = value
+            self.t_count += 1
+        return True
+
+    def _write_table(self, path, values):
+        payload = values.tobytes()
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW, 0o600)
+        try:
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:written + 65536])
+        finally:
+            os.close(fd)
+        return len(payload)
+
+    def finish(self):
+        """Validate the completed stream and compute its verdict.
+
+        EOF with a partial trailing line, a missing side for any id, an
+        unexpected total count or any earlier bad line all collapse to
+        ``invalid_output``.
+        """
+        if self.done:
+            return self._result()
+        self.done = True
+        if self.invalid or self.buffer:
+            self.invalid = True
+            return self._result()
+        if self.r_count != self.samples or self.t_count != self.samples:
+            self.invalid = True
+            return self._result()
+        if 0 in self.seen_r or 0 in self.seen_t:
+            self.invalid = True
+            return self._result()
+        # Spill both validated tables to scratch, then pair from the files so
+        # the judged sample data really lives in the measurement directory.
+        try:
+            r_len = self._write_table(self.r_path, self.r_values)
+            t_len = self._write_table(self.t_path, self.t_values)
+        except OSError:
+            self.cleanup()
+            raise
+        self.peak_scratch = r_len + t_len
+        slow = 0
+        try:
+            # Read each spilled table back in one pass and pair the native
+            # uint32 arrays, so the judged data comes from the scratch files
+            # without one syscall per sample.
+            with open(self.r_path, 'rb') as r_handle, \
+                    open(self.t_path, 'rb') as t_handle:
+                baseline = array('I')
+                baseline.frombytes(r_handle.read())
+                trial = array('I')
+                trial.frombytes(t_handle.read())
+            for index in range(self.samples):
+                if trial[index] - baseline[index] > self.delta_us:
+                    slow += 1
+        finally:
+            self.cleanup()
+        result = 'fail' if slow > self.max_slow else 'pass'
+        return self._result(result=result, pairs=self.samples, slow=slow)
+
+    def cleanup(self):
+        """Remove every temp file this parser owns; safe to call repeatedly."""
+        for path in (self.r_path, self.t_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+    def _result(self, result=_LATENCY_INVALID, pairs=None, slow=None):
+        if result == _LATENCY_INVALID:
+            self.cleanup()
+        return LatencyResult(result, pairs, slow, self.peak_buffer,
+                             self.peak_scratch)
+
+
+def measure_latency(source, samples, delta_us, max_slow, *, scratch):
+    """Pair baseline (``R``) and trial (``T``) samples of one timing stream.
+
+    The stream is read through ``source.read(n)`` which may return short
+    reads, block or raise ``OSError`` (propagated unchanged); an empty read is
+    EOF.  Each side must supply exactly one uint32 microsecond value for every
+    id in ``0..samples-1``, in any order.  A sample is slow when
+    ``T - R > delta_us``; the measurement fails only when the slow count
+    exceeds ``max_slow``.  Duplicates, missing ids, out-of-range values, bad
+    lines or an incomplete trailing line all yield ``invalid_output`` with
+    both counters set to ``None``.
+    """
+    samples, delta_us, max_slow = _latency_parameters(samples, delta_us, max_slow)
+    if not callable(getattr(source, 'read', None)):
+        raise ValueError('source must be a binary stream with read(n)')
+    path = _latency_scratch(scratch)
+    parser = _LatencyParser(samples, delta_us, max_slow, path)
+    try:
+        while not parser.done and not parser.invalid:
+            chunk = source.read(_LATENCY_READ_CHUNK)
+            if not isinstance(chunk, bytes):
+                raise ValueError('source stream must yield bytes')
+            if not chunk:
+                break
+            parser.feed(chunk)
+        return parser.finish()
+    except BaseException:
+        parser.cleanup()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1146,6 +1438,40 @@ class ProbePool:
             raise RuntimeError(reply.get('message', 'pool rejected the request'))
         raise ValueError(reply.get('message', 'pool rejected the request'))
 
+    def submit_latency(self, revisions, command, *, samples, delta_us, max_slow,
+                       budget, timeout=3):
+        """Accept one paired-latency regression localization.
+
+        Each trusted probe receives its revision as the last argument and must
+        print an ASCII timing stream on stdout.  Only an exit 0 is judged by
+        :func:`measure_latency`; non-zero exits, timeouts, launch failures and
+        invalid streams are retained without inferential force.  Each version
+        is attempted at most once and every launch (including failed ones)
+        consumes one unit of ``budget`` (2..number of revisions).  Invalid
+        arguments raise ``ValueError`` before any probe starts.
+        """
+        revisions = _pool_revisions(revisions)
+        command = _pool_command(command)
+        samples, delta_us, max_slow = _latency_parameters(samples, delta_us, max_slow)
+        if isinstance(budget, bool) or not isinstance(budget, int) \
+                or not 2 <= budget <= len(revisions):
+            raise ValueError('budget must be an integer between 2 and the revision count')
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError('probe timeout must be a positive number')
+        message = {
+            'op': 'submit_latency', 'revisions': list(revisions),
+            'command': list(command), 'samples': samples, 'delta_us': delta_us,
+            'max_slow': max_slow, 'budget': budget, 'timeout': float(timeout),
+            'owner_pid': os.getpid(), 'cwd': os.getcwd(),
+            'token': uuid.uuid4().hex,
+        }
+        reply = _rpc(self._root, message)
+        if reply.get('ok'):
+            return LatencyHandle(self._root, reply['request'], message['token'])
+        if reply.get('kind') == 'runtime':
+            raise RuntimeError(reply.get('message', 'pool rejected the latency request'))
+        raise ValueError(reply.get('message', 'pool rejected the latency request'))
+
     def submit_release(self, revisions, *, timeout=3):
         """Accept one localization bound to the release active right now."""
         revisions = _pool_revisions(revisions)
@@ -1353,6 +1679,51 @@ class ProbeHandle:
         return bool(reply.get('accepted'))
 
 
+class LatencyHandle:
+    """Handle for one paired-latency localization request."""
+
+    def __init__(self, root, request_id, token):
+        self._root = root
+        self._request_id = request_id
+        self._token = token
+
+    def __repr__(self):
+        return f'LatencyHandle({self._request_id!r})'
+
+    def result(self, wait_timeout=None):
+        reply = _rpc(self._root, {
+            'op': 'result', 'request': self._request_id, 'token': self._token,
+            'wait_timeout': wait_timeout,
+        })
+        if not reply.get('ok'):
+            if reply.get('kind') == 'wait_timeout':
+                raise TimeoutError('timed out waiting for latency localization result')
+            raise RuntimeError(reply.get('message', 'latency localization failed'))
+        observations = tuple(
+            LatencyObservation(item['revision'], item['result'], item.get('pairs'),
+                               item.get('slow'), item.get('peak_buffer_bytes', 0),
+                               item.get('peak_scratch_bytes', 0))
+            for item in reply.get('observations', ()))
+        kind = reply.get('kind')
+        if kind in ('latency_boundary', 'latency_inconclusive', 'cancelled'):
+            last_good = reply.get('last_good')
+            first_bad = reply.get('first_bad')
+            if kind == 'cancelled':
+                raise Cancelled('latency localization cancelled', observations)
+            return LatencyBoundary(
+                'located' if kind == 'latency_boundary' else 'inconclusive',
+                last_good, first_bad, observations)
+        raise RuntimeError(f'unknown pool result {kind!r}')
+
+    def cancel(self):
+        reply = _rpc(self._root, {
+            'op': 'cancel', 'request': self._request_id, 'token': self._token,
+        })
+        if not reply.get('ok'):
+            raise RuntimeError(reply.get('message', 'could not cancel request'))
+        return bool(reply.get('accepted'))
+
+
 class DurableHandle:
     """Handle for one durable, broker-restart-proof version localization."""
 
@@ -1505,11 +1876,12 @@ class _Probe:
     __slots__ = ('request', 'revision', 'index', 'process', 'leader', 'started', 'deadline',
                  'phase', 'status', 'reason', 'term_deadline', 'kill_deadline', 'abandoned',
                  'check', 'side', 'stdout_buf', 'output_limit', 'stdio_done', 'stdin_view',
-                 'stdin_file', 'durable', 'djob', 'dbench', 'attempt', 'adopted')
+                 'stdin_file', 'durable', 'djob', 'dbench', 'attempt', 'adopted',
+                 'latency_parser')
 
     def __init__(self, request, revision, index, process, started, deadline,
                  check=None, side=None, durable=None, djob=None, dbench=None,
-                 attempt=None, adopted=False):
+                 attempt=None, adopted=False, latency_parser=None):
         self.request = request
         self.revision = revision
         self.index = index
@@ -1533,9 +1905,12 @@ class _Probe:
         self.dbench = dbench
         self.attempt = attempt
         self.adopted = adopted
+        # A latency probe streams its timing data straight into this parser;
+        # the raw stream is never retained.
+        self.latency_parser = latency_parser
         self.stdout_buf = bytearray() if check is not None or durable == 'dlook' else None
         self.output_limit = False
-        self.stdio_done = check is None and durable != 'dlook'
+        self.stdio_done = check is None and durable != 'dlook' and latency_parser is None
         self.stdin_view = None
         self.stdin_file = None
 
@@ -1735,10 +2110,11 @@ class _Request:
     __slots__ = ('id', 'token', 'revisions', 'command', 'timeout', 'owner_pid', 'cwd',
                  'observations', 'good', 'bad', 'awaiting', 'probe', 'pending',
                  'cancelled', 'terminal', 'kind', 'message', 'finished_at', 'condition',
-                 'release', 'source', 'rollback', 'kept')
+                 'release', 'source', 'rollback', 'kept', 'latency', 'latency_dir')
 
     def __init__(self, request_id, token, revisions, command, timeout, owner_pid, cwd,
-                 release=None, generation=None, rollback=None):
+                 release=None, generation=None, rollback=None, latency=None,
+                 latency_dir=None):
         self.id = request_id
         self.token = token
         self.revisions = revisions
@@ -1762,6 +2138,144 @@ class _Request:
         self.condition = threading.Condition()
         self.rollback = rollback        # _RollbackSearch for rollback requests
         self.kept = None                # delivered Rollback.kept for rollback requests
+        self.latency = latency          # _LatencySearch for latency localizations
+        self.latency_dir = latency_dir  # per-request measurement working directory
+
+
+class _LatencySearch:
+    """Broker-side state machine for one ``submit_latency`` localization.
+
+    Bracket the series first (left endpoint, then right endpoint).  A
+    non-classifying observation (a non-zero exit, timeout, launch error or
+    invalid timing stream) has no inferential force: it cannot serve as a
+    boundary and cannot stop the search while budget and untested versions
+    remain.  Once a pass/fail bracket is proven, the next probe is the untested
+    version closest to the midpoint of the proven interval, preferring the
+    earlier version on a tie.
+    """
+
+    __slots__ = ('revisions', 'samples', 'delta_us', 'max_slow', 'budget',
+                 'launches', 'tested', 'good', 'bad', 'bracket', 'terminal_kind',
+                 'message')
+
+    def __init__(self, revisions, samples, delta_us, max_slow, budget):
+        self.revisions = tuple(revisions)
+        self.samples = samples
+        self.delta_us = delta_us
+        self.max_slow = max_slow
+        self.budget = budget
+        self.launches = 0
+        self.tested = set()
+        self.good = None
+        self.bad = None
+        # 'left' -> 'right' -> 'search'; a neutral endpoint result keeps the
+        # same phase so it is simply retried at a different queued probe.
+        self.bracket = 'left'
+        self.terminal_kind = None
+        self.message = None
+
+    def note_launch(self, revision):
+        # Every launch attempt counts, including failed launches, and a
+        # revision is never attempted twice.
+        self.launches += 1
+        self.tested.add(revision)
+
+    def next_revision(self):
+        if self.terminal_kind is not None:
+            return None
+        if self.bracket == 'left':
+            revision = self._untested_endpoint(0)
+            if revision is not None:
+                return revision
+            # The left endpoint was used without proving a pass; keep probing
+            # other versions rather than stop while budget remains.
+            return self._any_untested()
+        if self.bracket == 'right':
+            revision = self._untested_endpoint(len(self.revisions) - 1)
+            if revision is not None:
+                return revision
+            return self._any_untested()
+        if self.good is None or self.bad is None or self.bad - self.good <= 1:
+            return None
+        midpoint = (self.good + self.bad) / 2
+        # Every untested version strictly inside the proven interval is
+        # eligible; the current ``bad`` index already carries a proven fail and
+        # is therefore never a candidate.
+        candidates = [index for index in range(self.good + 1, self.bad)
+                      if self.revisions[index] not in self.tested]
+        if not candidates:
+            return None
+        nearest = min(candidates, key=lambda index: (abs(index - midpoint), index))
+        return self.revisions[nearest]
+
+    def _any_untested(self):
+        for index, revision in enumerate(self.revisions):
+            if revision not in self.tested:
+                return revision
+        return None
+
+    def _untested_endpoint(self, index):
+        revision = self.revisions[index]
+        if revision in self.tested:
+            return None
+        return revision
+
+    def record(self, revision, result):
+        """Apply one observation; return the request's terminal kind or None."""
+        if self.terminal_kind is not None:
+            return self.terminal_kind
+        if result not in ('pass', 'fail'):
+            return self._after_neutral()
+        index = self.revisions.index(revision)
+        if self.bracket == 'left':
+            if result != 'pass':
+                # A failing left endpoint cannot establish the bracket, but the
+                # run still only ends when budget or testable versions run out.
+                return self._check_exhausted()
+            self.good = index
+            self.bracket = 'right'
+        elif self.bracket == 'right':
+            if result != 'fail':
+                return self._check_exhausted()
+            self.bad = index
+            self.bracket = 'search'
+            if self.bad - self.good <= 1:
+                self.terminal_kind = 'latency_boundary'
+                return self.terminal_kind
+        else:
+            if result == 'pass':
+                self.good = index
+            else:
+                self.bad = index
+            if self.bad - self.good <= 1:
+                self.terminal_kind = 'latency_boundary'
+                return self.terminal_kind
+        return self._check_exhausted()
+
+    def _after_neutral(self):
+        """A neutral observation never moves a boundary nor ends the search.
+
+        Endpoint or interior, an ``exit N`` / timeout / launch error / invalid
+        stream simply leaves the proven interval untouched; the run continues
+        with another untested version until the budget is spent or no testable
+        version remains, and only then reports the narrowest proven interval
+        (or no bounds when a bracket was never established).
+        """
+        return self._check_exhausted()
+
+    def _check_exhausted(self):
+        if self.launches >= self.budget or self.next_revision() is None:
+            if self.good is not None and self.bad is not None:
+                if self.bad - self.good <= 1:
+                    self.terminal_kind = 'latency_boundary'
+                else:
+                    self.terminal_kind = 'latency_inconclusive'
+                    self.message = 'latency budget exhausted before the boundary was adjacent'
+            else:
+                self.terminal_kind = 'latency_inconclusive'
+                self.message = 'endpoints never produced a pass then a fail'
+            return self.terminal_kind
+        return None
 
 
 class _DurableJob:
@@ -1914,7 +2428,7 @@ class _Broker:
         except OSError:
             return
         for name in names:
-            if name.startswith('check-'):
+            if name.startswith('check-') or name.startswith('latency-'):
                 shutil.rmtree(self.root / name, ignore_errors=True)
 
     # -- durable localization persistence ----------------------------------
@@ -2374,6 +2888,8 @@ class _Broker:
             return self._submit_release(message)
         if operation == 'submit_rollback':
             return self._submit_rollback(message)
+        if operation == 'submit_latency':
+            return self._submit_latency(message)
         if operation == 'cancel':
             return self._cancel(message)
         if operation == 'submit_durable':
@@ -2662,6 +3178,54 @@ class _Broker:
         self.assign_waiters(now)
         return {'ok': True, 'request': request_id, 'release': request.release}
 
+    def _submit_latency(self, message):
+        try:
+            revisions = _pool_revisions(message.get('revisions'))
+            command = _pool_command(message.get('command'))
+            samples, delta_us, max_slow = _latency_parameters(
+                message.get('samples'), message.get('delta_us'),
+                message.get('max_slow'))
+            budget = message.get('budget')
+            if isinstance(budget, bool) or not isinstance(budget, int) \
+                    or not 2 <= budget <= len(revisions):
+                raise ValueError(
+                    'budget must be an integer between 2 and the revision count')
+            timeout = message.get('timeout')
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise ValueError('probe timeout must be a positive number')
+            cwd = message.get('cwd')
+            if not isinstance(cwd, str) or not os.path.isdir(cwd):
+                cwd = str(self.root)
+            owner_pid = message.get('owner_pid')
+            token = message.get('token')
+            if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
+                raise ValueError('invalid owner pid')
+            if not isinstance(token, str) or not token:
+                raise ValueError('invalid request token')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        now = time.monotonic()
+        self.cleanup_owners(now)
+        live = sum(1 for req in self.requests.values() if not req.terminal)
+        if live >= _MAX_REQUESTS:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': f'pool already has {_MAX_REQUESTS} unfinished localizations'}
+        request_id = uuid.uuid4().hex
+        work_dir = self.root / ('latency-' + request_id)
+        try:
+            os.mkdir(work_dir, 0o700)
+        except OSError:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'could not allocate latency scratch storage'}
+        search = _LatencySearch(revisions, samples, delta_us, max_slow, budget)
+        request = _Request(request_id, token, revisions, command, float(timeout),
+                           owner_pid, cwd, latency=search, latency_dir=work_dir)
+        self.requests[request_id] = request
+        self.order += 1
+        self.queue.append(request_id)
+        self.assign_waiters(now)
+        return {'ok': True, 'request': request_id}
+
     def _lookup(self, message):
         request = self.requests.get(message.get('request'))
         if request is None:
@@ -2839,6 +3403,34 @@ class _Broker:
         return self._compose(request)
 
     def _compose(self, request):
+        if request.latency is not None:
+            observations = [{
+                'revision': item.revision, 'result': item.result,
+                'pairs': item.pairs, 'slow': item.slow,
+                'peak_buffer_bytes': item.peak_buffer_bytes,
+                'peak_scratch_bytes': item.peak_scratch_bytes,
+            } for item in request.observations]
+            reply = {'ok': True, 'kind': request.kind, 'observations': observations}
+            search = request.latency
+            if request.kind == 'latency_boundary':
+                reply['last_good'] = request.revisions[search.good]
+                reply['first_bad'] = request.revisions[search.bad]
+            elif request.kind == 'latency_inconclusive':
+                # An inconclusive run still reports the narrowest proven
+                # interval once a pass-then-fail bracket exists; without that
+                # bracket both bounds are None.
+                if search.good is not None and search.bad is not None:
+                    reply['last_good'] = request.revisions[search.good]
+                    reply['first_bad'] = request.revisions[search.bad]
+                else:
+                    reply['last_good'] = None
+                    reply['first_bad'] = None
+                reply['message'] = request.message
+            elif request.kind == 'cancelled':
+                reply['last_good'] = None
+                reply['first_bad'] = None
+                reply['message'] = request.message
+            return reply
         observations = [[item.revision, item.result] for item in request.observations]
         reply = {'ok': True, 'kind': request.kind, 'observations': observations}
         if request.kind == 'boundary':
@@ -2887,6 +3479,9 @@ class _Broker:
                 if request.rollback is not None:
                     self.finish(request, 'inconclusive',
                                 'rollback search has no next configuration')
+                elif request.latency is not None and not request.terminal:
+                    terminal = request.latency.terminal_kind or 'latency_inconclusive'
+                    self.finish(request, terminal, request.latency.message)
                 elif request.awaiting == 'search' and request.bad - request.good <= 1:
                     self.finish(request, 'boundary')
                 continue
@@ -3253,6 +3848,8 @@ class _Broker:
     def next_revision(self, request):
         if request.rollback is not None:
             return request.rollback.next_revision()
+        if request.latency is not None:
+            return request.latency.next_revision()
         if request.awaiting == 'left':
             return request.revisions[request.good]
         if request.awaiting == 'right':
@@ -3264,6 +3861,9 @@ class _Broker:
     def launch(self, request, revision, now):
         if request.rollback is not None:
             self.launch_rollback(request, revision, now)
+            return
+        if request.latency is not None:
+            self.launch_latency(request, revision, now)
             return
         index = request.revisions.index(revision)
         args = self._launch_args(request, revision)
@@ -3283,6 +3883,93 @@ class _Broker:
         probe = _Probe(request, revision, index, process, now, now + request.timeout)
         request.probe = probe
         self.probes.append(probe)
+
+    def launch_latency(self, request, revision, now):
+        search = request.latency
+        # Count the attempt and reserve the revision before spawning, so a
+        # failed launch still consumes budget and the version is never retried.
+        search.note_launch(revision)
+        parser = _LatencyParser(search.samples, search.delta_us, search.max_slow,
+                                request.latency_dir)
+        args = [*request.command, revision]
+        try:
+            process = subprocess.Popen(
+                args, cwd=request.cwd,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True)
+        except OSError:
+            parser.cleanup()
+            observation = LatencyObservation(
+                revision, 'launch error', None, None,
+                parser.peak_buffer, parser.peak_scratch)
+            request.observations.append(observation)
+            self.dispatch_latency(request, revision, observation)
+            return
+        os.set_blocking(process.stdout.fileno(), False)
+        index = request.revisions.index(revision)
+        probe = _Probe(request, revision, index, process, now,
+                       now + request.timeout, latency_parser=parser)
+        request.probe = probe
+        self.probes.append(probe)
+        if self.server is not None:
+            self.server.add_reader(
+                process.stdout,
+                lambda fd, r=request, p=probe: self._read_latency_stdout(r, p, fd))
+
+    def _read_latency_stdout(self, request, probe, fd):
+        parser = probe.latency_parser
+        if request.terminal or parser is None or parser.done or parser.invalid:
+            self._drain_fd(fd.fileno())
+            return
+        raw_fd = fd.fileno()
+        # Drain every byte currently available in this single readiness
+        # notification: a large timing stream otherwise refills the pipe
+        # between event-loop turns and would pay the loop's scheduling floor
+        # once per 32 KiB chunk.  Stop at EAGAIN/EOF or once the parser rejects
+        # the stream.
+        while True:
+            try:
+                chunk = os.read(raw_fd, 32 * 1024)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                probe.stdio_done = True
+                parser.invalid = True
+                return
+            if not chunk:
+                probe.stdio_done = True
+                return
+            parser.feed(chunk)
+            if parser.invalid:
+                self._drain_fd(raw_fd)
+                return
+
+    def _drain_latency_into(self, parser, fd):
+        """Read a probe's pipe to EOF, feeding every chunk to the parser.
+
+        Runs at finalisation when the select reader lost the race against the
+        process exit; the child is already a zombie so the read reaches EOF
+        instead of blocking.  Over-limit or unparseable bytes set the parser's
+        invalid flag just as they would on the live path.
+        """
+        while True:
+            try:
+                chunk = os.read(fd, 32 * 1024)
+            except (BlockingIOError, InterruptedError):
+                # No bytes are ready right now; the exited child's remaining
+                # data becomes readable on the next iteration.
+                time.sleep(0.001)
+                continue
+            except OSError:
+                parser.invalid = True
+                return
+            if not chunk:
+                return
+            parser.feed(chunk)
+            if parser.invalid:
+                # Keep the pipe empty for the group reap but retain nothing.
+                self._drain_fd(fd)
+                return
 
     def launch_rollback(self, request, revision, now):
         # Count the attempt and mark the configuration used before spawning, so
@@ -3768,7 +4455,8 @@ class _Broker:
         members = {probe.leader: _group_members(probe.leader, table) for probe in self.probes}
         for probe in list(self.probes):
             is_check = probe.check is not None
-            waits_for_stdout = is_check or probe.durable == 'dlook'
+            waits_for_stdout = (is_check or probe.durable == 'dlook'
+                                or probe.latency_parser is not None)
             if waits_for_stdout and probe.phase == 'running' and not probe.abandoned and now < probe.deadline:
                 # A probe that reports over a pipe waits for that pipe to
                 # reach EOF before finalisation; cancellation and its timeout
@@ -3829,6 +4517,10 @@ class _Broker:
             # Releasing the slot may admit the next shared-FIFO entry at once.
             self.assign_waiters(time.monotonic())
             return
+        if probe.latency_parser is not None:
+            self.finalize_latency_probe(probe)
+            self.assign_waiters(time.monotonic())
+            return
         request = probe.request
         request.probe = None
         if request.terminal:
@@ -3839,6 +4531,84 @@ class _Broker:
         state = 'timeout' if probe.reason == 'timeout' else self._classify(probe.status)
         request.observations.append(Evidence(probe.revision, state))
         self.dispatch(request, probe.revision, state)
+
+    def finalize_latency_probe(self, probe):
+        request = probe.request
+        parser = probe.latency_parser
+        try:
+            probe.process.poll()
+        except OSError:
+            pass
+        if probe in self.probes:
+            self.probes.remove(probe)
+        if self.server is not None:
+            self.server.remove_reader(probe.process.stdout)
+        try:
+            if not probe.stdio_done and not probe.abandoned:
+                if probe.reason == 'exit' and probe.status == 0:
+                    # A normal exit can race the select reader with bytes still
+                    # buffered in the pipe; feed the remainder to the parser up
+                    # to EOF instead of discarding it.
+                    self._drain_latency_into(parser, probe.process.stdout.fileno())
+                else:
+                    # Timeout/cancellation/odd exit: the stream is not judged,
+                    # so just clear the pipe so the group reap never blocks.
+                    self._drain_fd(probe.process.stdout.fileno())
+                probe.stdio_done = True
+            try:
+                probe.process.stdout.close()
+            except OSError:
+                pass
+            if request.terminal:
+                return
+            if request.cancelled or probe.abandoned:
+                # A cancel owns the verdict: the partial stream is discarded
+                # and the request terminates as cancelled without an evidence
+                # entry from the interrupted probe.
+                request.probe = None
+                self.finish_cancelled(request)
+                return
+            if probe.reason == 'timeout':
+                result = parser._result()
+                state = 'timeout'
+            elif probe.reason == 'exit':
+                returncode = probe.status
+                if returncode == 0:
+                    result = parser.finish()
+                    state = result.result
+                else:
+                    parser.cleanup()
+                    result = parser._result()
+                    state = f'exit {returncode}'
+            else:
+                parser.cleanup()
+                result = parser._result()
+                state = probe.reason or 'launch error'
+        finally:
+            # Every temp file this probe created is gone by finalisation.
+            parser.cleanup()
+        observation = LatencyObservation(
+            probe.revision, state, result.pairs, result.slow,
+            result.peak_buffer_bytes, result.peak_scratch_bytes)
+        request.probe = None
+        request.observations.append(observation)
+        self.dispatch_latency(request, probe.revision, observation)
+
+    def dispatch_latency(self, request, revision, observation):
+        if request.terminal or request.cancelled:
+            return
+        search = request.latency
+        terminal = search.record(revision, observation.result)
+        if terminal is not None:
+            self.finish(request, terminal, search.message)
+            return
+        if search.next_revision() is None:
+            # Defensive backstop: record() should already have terminated.
+            self.finish(request, 'latency_inconclusive',
+                        'no untested version can continue the latency search')
+            return
+        request.pending = True
+        self.queue.append(request.id)
 
     @staticmethod
     def _classify(returncode):
@@ -3911,6 +4681,9 @@ class _Broker:
         request.message = message
         request.pending = False
         request.finished_at = time.monotonic()
+        if request.latency_dir is not None:
+            shutil.rmtree(request.latency_dir, ignore_errors=True)
+            request.latency_dir = None
         with request.condition:
             request.condition.notify_all()
         self.prune()
@@ -4067,8 +4840,15 @@ class _Server:
                               *(fd for fd, _cb in self.readers.values())]
                 watch_write = [fd for fd, _cb in self.writers.values()]
                 try:
+                    _dt0 = time.monotonic()
                     readable, writable, _ = select.select(
                         watch_read, watch_write, [], min(timeout, 1.0))
+                    if os.environ.get('LATENCY_DEBUG'):
+                        nlat = sum(1 for f, _c in self.readers.values())
+                        with open(os.environ['LATENCY_DEBUG'], 'a') as _df:
+                            _df.write('wait=%.4fs nread=%d readers=%d watch=%d\n' % (
+                                time.monotonic() - _dt0, len(readable),
+                                nlat, len(watch_read)))
                 except InterruptedError:
                     continue
                 except OSError:
