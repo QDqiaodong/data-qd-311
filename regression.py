@@ -68,10 +68,87 @@ class ReleaseStorageFull(RuntimeError):
     """A pool cannot retain another complete release payload."""
 
 
+class ReleaseGateDenied(RuntimeError):
+    """A staged release could not be promoted through the release gate.
+
+    ``reason`` is one of ``unverified`` (the check has not reached an
+    ``approved`` verdict), ``stale_base`` (the active generation changed
+    since the check ran) or ``stale_candidate`` (the tested candidate is no
+    longer staged).
+    """
+
+    def __init__(self, reason):
+        super().__init__(f'release promotion denied: {reason}')
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class ProbeEvidence:
+    """What one release-check probe actually reported.
+
+    ``result`` is the ordinary exit classification (``pass`` / ``fail`` /
+    ``exit N`` / ``timeout`` / ``launch error``); a stdout receipt over the
+    1024-byte limit is additionally flagged with ``output_limit``.  Missing
+    or invalid receipt fields are ``None``.
+    """
+
+    result: str
+    bytes: object = None
+    sha256: object = None
+    output_limit: bool = False
+
+
+@dataclass(frozen=True)
+class ReleaseCheck:
+    """The terminal verdict of one staged-release regression check."""
+
+    status: str
+    base: str
+    candidate: str
+    revision: str
+    trace_bytes: object
+    sha256: object
+    control: object
+    trial: object
+    peak_buffer_bytes: int
+    peak_spool_bytes: int
+
+
 _MAX_RELEASE_DATA = 1024 * 1024
 _MAX_RELEASE_LIMIT = 32 * 1024 * 1024
 _MIN_RELEASE_LIMIT = 2
 _RELEASE_CHUNK = 64 * 1024
+
+# Release-check traffic bounds.  User-space copies of the recorded stream
+# retained by the library (buffers waiting to be handed to a probe) total at
+# most this many bytes; kernel pipe pages and the trusted commands' own
+# memory are not charged.
+_TRACE_BUFFER_BUDGET = 256 * 1024
+# Streams no larger than this stay in memory; larger ones spill to a spool
+# file so the retained user-space copies never approach the budget.
+_TRACE_SPILL_THRESHOLD = 128 * 1024
+_MIN_TRACE_LIMIT = 1
+_MAX_TRACE_LIMIT = 16 * 1024 * 1024
+_RECEIPT_MAX_BYTES = 1024
+_CHECK_FINISHED_TTL = 60.0
+
+
+def _trace_limit_value(value):
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not _MIN_TRACE_LIMIT <= value <= _MAX_TRACE_LIMIT):
+        raise ValueError('trace_limit must be an integer between 1 byte and 16 MiB')
+    return value
+
+
+def _check_timeout_value(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError('release-check timeout must be a positive number of seconds')
+    return float(value)
+
+
+def _record_command(command):
+    """The recorder is a trusted command executed exactly as supplied."""
+    return _pool_command(command)
 
 
 def _release_size(value, name):
@@ -788,13 +865,15 @@ class _ReleaseImport:
     files are complete; the broker only records them as the active generation.
     """
 
-    def __init__(self, pool, manifest, program, manifest_size, program_size, byte_limit):
+    def __init__(self, pool, manifest, program, manifest_size, program_size, byte_limit,
+                 stage=False):
         self._root = pool._root
         self._manifest_source = manifest
         self._program_source = program
         self._manifest_size = manifest_size
         self._program_size = program_size
         self._byte_limit = byte_limit
+        self._stage = stage
         self._token = uuid.uuid4().hex
         self._manifest_name = 'manifest-' + uuid.uuid4().hex
         self._program_name = 'program-' + uuid.uuid4().hex
@@ -818,6 +897,7 @@ class _ReleaseImport:
             'manifest_name': self._manifest_name,
             'program_name': self._program_name,
             'inflight': self._declared,
+            'stage': self._stage,
         })
         self._reject(reply)
         try:
@@ -826,7 +906,7 @@ class _ReleaseImport:
                 'op': 'publish_finish', 'token': self._token,
                 'manifest_name': self._manifest_name,
                 'program_name': self._program_name,
-                'ident': self._ident,
+                'ident': self._ident, 'stage': self._stage,
             })
         except BaseException:
             self._abort()
@@ -946,6 +1026,71 @@ class ProbePool:
             raise ValueError('release inputs must be binary streams with read(n)')
         return _ReleaseImport(self, manifest, program, manifest_size, program_size,
                               byte_limit).run()
+
+    def stage_release(self, manifest, program, *, manifest_size, program_size, byte_limit):
+        """Import a candidate generation without changing the active release.
+
+        Uses the same validation, stream draining, concurrent-import rules and
+        storage quota as :meth:`publish_release`, but the imported pair is
+        kept as a staged candidate: ``active_release()`` is left untouched.
+        An active generation must already exist.  At most one successfully
+        staged candidate exists per pool; staging a second one while the
+        first remains raises ``RuntimeError``.  Returns the candidate's own
+        identifier.
+        """
+        manifest_size = _release_size(manifest_size, 'manifest')
+        program_size = _release_size(program_size, 'program')
+        byte_limit = _release_limit(byte_limit)
+        if not callable(getattr(manifest, 'read', None)) or not callable(getattr(program, 'read', None)):
+            raise ValueError('release inputs must be binary streams with read(n)')
+        return _ReleaseImport(self, manifest, program, manifest_size, program_size,
+                              byte_limit, stage=True).run()
+
+    def discard_staged(self, candidate):
+        """Drop a staged candidate and return its storage quota.
+
+        Unknown candidate identifiers raise ``ValueError``; a candidate still
+        referenced by an unfinished release check raises ``RuntimeError``.
+        """
+        if not isinstance(candidate, str) or not candidate:
+            raise ValueError('candidate must be a non-empty generation identifier')
+        reply = _rpc(self._root, {'op': 'discard_staged', 'candidate': candidate})
+        if reply.get('ok'):
+            return None
+        if reply.get('kind') == 'runtime':
+            raise RuntimeError(reply.get('message', 'candidate is still in use'))
+        raise ValueError(reply.get('message', 'unknown staged candidate'))
+
+    def submit_release_check(self, candidate, revision, record, *, trace_limit, timeout=3):
+        """Accept one active-vs-candidate regression check.
+
+        The check binds the generation active at acceptance as the control
+        and ``candidate`` as the trial.  The trusted ``record`` command is
+        executed exactly as supplied to capture one binary trace, which is
+        then replayed once through each generation's probe.  Returns a
+        :class:`ReleaseCheckHandle`; invalid arguments raise ``ValueError``
+        before any process starts, and capacity failures raise
+        ``RuntimeError``.
+        """
+        record = _record_command(record)
+        trace_limit = _trace_limit_value(trace_limit)
+        timeout = _check_timeout_value(timeout)
+        if not isinstance(candidate, str) or not candidate:
+            raise ValueError('candidate must be a non-empty generation identifier')
+        if not isinstance(revision, str) or not revision:
+            raise ValueError('revision must be a non-empty version string')
+        message = {
+            'op': 'submit_release_check', 'candidate': candidate,
+            'revision': revision, 'record': list(record),
+            'trace_limit': trace_limit, 'timeout': timeout,
+            'owner_pid': os.getpid(), 'token': uuid.uuid4().hex,
+        }
+        reply = _rpc(self._root, message)
+        if reply.get('ok'):
+            return ReleaseCheckHandle(self._root, reply['check'], message['token'])
+        if reply.get('kind') == 'runtime':
+            raise RuntimeError(reply.get('message', 'pool rejected the release check'))
+        raise ValueError(reply.get('message', 'pool rejected the release check'))
 
     def submit(self, revisions, command, *, timeout=3):
         revisions = _pool_revisions(revisions)
@@ -1073,6 +1218,65 @@ class ProbeHandle:
         return bool(reply.get('accepted'))
 
 
+class ReleaseCheckHandle:
+    """Handle for one accepted staged-release regression check."""
+
+    def __init__(self, root, check_id, token):
+        self._root = root
+        self._check_id = check_id
+        self._token = token
+
+    def __repr__(self):
+        return f'ReleaseCheckHandle({self._check_id!r})'
+
+    def result(self, wait_timeout=None):
+        reply = _rpc(self._root, {
+            'op': 'check_result', 'check': self._check_id, 'token': self._token,
+            'wait_timeout': wait_timeout,
+        })
+        if not reply.get('ok'):
+            if reply.get('kind') == 'wait_timeout':
+                raise TimeoutError('timed out waiting for release-check result')
+            raise RuntimeError(reply.get('message', 'release check failed'))
+        if reply.get('kind') == 'cancelled':
+            raise Cancelled('release check cancelled')
+        control = self._evidence(reply.get('control'))
+        trial = self._evidence(reply.get('trial'))
+        return ReleaseCheck(
+            status=reply['status'], base=reply['base'], candidate=reply['candidate'],
+            revision=reply['revision'], trace_bytes=reply.get('trace_bytes'),
+            sha256=reply.get('sha256'), control=control, trial=trial,
+            peak_buffer_bytes=reply.get('peak_buffer_bytes', 0),
+            peak_spool_bytes=reply.get('peak_spool_bytes', 0))
+
+    @staticmethod
+    def _evidence(item):
+        if not isinstance(item, dict):
+            return None
+        return ProbeEvidence(result=item.get('result'), bytes=item.get('bytes'),
+                             sha256=item.get('sha256'),
+                             output_limit=bool(item.get('output_limit')))
+
+    def cancel(self):
+        reply = _rpc(self._root, {
+            'op': 'check_cancel', 'check': self._check_id, 'token': self._token,
+        })
+        if not reply.get('ok'):
+            raise RuntimeError(reply.get('message', 'could not cancel release check'))
+        return bool(reply.get('accepted'))
+
+    def promote(self):
+        """Ask the pool to switch the active release to the tested candidate."""
+        reply = _rpc(self._root, {
+            'op': 'promote', 'check': self._check_id, 'token': self._token,
+        })
+        if reply.get('ok'):
+            return reply.get('release')
+        if reply.get('kind') == 'gate':
+            raise ReleaseGateDenied(reply.get('reason', 'unverified'))
+        raise RuntimeError(reply.get('message', 'release promotion failed'))
+
+
 # ---------------------------------------------------------------------------
 # Shared pool, broker side
 # ---------------------------------------------------------------------------
@@ -1129,9 +1333,12 @@ def _group_members(leader, table):
 
 class _Probe:
     __slots__ = ('request', 'revision', 'index', 'process', 'leader', 'started', 'deadline',
-                 'phase', 'status', 'reason', 'term_deadline', 'kill_deadline', 'abandoned')
+                 'phase', 'status', 'reason', 'term_deadline', 'kill_deadline', 'abandoned',
+                 'check', 'side', 'stdout_buf', 'output_limit', 'stdio_done', 'stdin_view',
+                 'stdin_file')
 
-    def __init__(self, request, revision, index, process, started, deadline):
+    def __init__(self, request, revision, index, process, started, deadline,
+                 check=None, side=None):
         self.request = request
         self.revision = revision
         self.index = index
@@ -1145,6 +1352,172 @@ class _Probe:
         self.term_deadline = None
         self.kill_deadline = None
         self.abandoned = False
+        # Release-check probes occupy an ordinary slot but belong to a check.
+        self.check = check
+        self.side = side
+        self.stdout_buf = bytearray() if check is not None else None
+        self.output_limit = False
+        self.stdio_done = check is None
+        self.stdin_view = None
+        self.stdin_file = None
+
+
+class _Recorder:
+    """The single recording process of a release check.
+
+    Recorders never occupy a test-resource slot: only the two replay probes
+    do.  They still run in their own process group so the broker can reap
+    them on timeout, over-limit reads, cancellation or owner loss.
+    """
+
+    __slots__ = ('check', 'process', 'leader', 'started', 'deadline', 'phase',
+                 'status', 'reason', 'term_deadline', 'kill_deadline', 'stdout_done')
+
+    def __init__(self, check, process, started, deadline):
+        self.check = check
+        self.process = process
+        self.leader = process.pid
+        self.started = started
+        self.deadline = deadline
+        self.phase = 'running'
+        self.status = None
+        self.reason = None
+        self.term_deadline = None
+        self.kill_deadline = None
+        self.stdout_done = False
+
+
+class _TraceStore:
+    """Retains the one recorded stream and accounts every library copy.
+
+    Small streams stay in a single in-memory buffer; larger streams spill to
+    one spool file so the total user-space bytes the library retains never
+    approach the 256 KiB budget (kernel pipe pages and the trusted commands'
+    own memory are not counted).  The spool holds at most ``trace_limit``
+    bytes: the byte that crosses the limit is refused.
+    """
+
+    def __init__(self, limit, spool_dir):
+        self.limit = limit
+        self.spool_dir = spool_dir
+        self.memory = bytearray()
+        self.spool_path = None
+        self.spool_fd = None
+        self.total = 0
+        self.sha = hashlib.sha256()
+        self.over_limit = False
+        self.peak_buffer = 0
+        self.peak_spool = 0
+
+    def _charge(self, chunk_len):
+        retained = len(self.memory) + chunk_len
+        if retained > self.peak_buffer:
+            self.peak_buffer = retained
+
+    def handle(self, chunk):
+        """Absorb one recorder chunk; return False once the limit is crossed."""
+        if self.over_limit:
+            return False
+        if self.total + len(chunk) > self.limit:
+            # The stream crossed trace_limit: keep draining the pipe (the
+            # caller discards further bytes) but retain nothing more.
+            self.over_limit = True
+            self._charge(0)
+            return False
+        self.total += len(chunk)
+        self.sha.update(chunk)
+        if self.spool_fd is None and self.total <= _TRACE_SPILL_THRESHOLD:
+            self._charge(len(chunk))
+            self.memory.extend(chunk)
+            if self.total > _TRACE_SPILL_THRESHOLD:
+                self._spill()
+            return True
+        if self.spool_fd is None:
+            self._spill()
+        # The chunk itself is the only transient user-space copy; it is
+        # written straight to the spool and never retained.
+        self._charge(len(chunk))
+        os.write(self.spool_fd, chunk)
+        self.peak_spool = self.total
+        return True
+
+    def _spill(self):
+        path = self.spool_dir / ('trace-' + uuid.uuid4().hex + '.bin')
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        self.spool_path = path
+        self.spool_fd = fd
+        if self.memory:
+            os.write(fd, self.memory)
+            self.peak_spool = len(self.memory)
+            self.memory.clear()
+
+    def finish(self):
+        if self.spool_fd is not None:
+            os.fsync(self.spool_fd)
+            os.close(self.spool_fd)
+            self.spool_fd = None
+
+    def cleanup(self):
+        if self.spool_fd is not None:
+            try:
+                os.close(self.spool_fd)
+            except OSError:
+                pass
+            self.spool_fd = None
+        if self.spool_path is not None:
+            try:
+                os.unlink(self.spool_path)
+            except OSError:
+                pass
+            self.spool_path = None
+        self.memory.clear()
+
+
+class _ReleaseCheck:
+    """Broker-side state machine for one staged-release regression check."""
+
+    __slots__ = ('id', 'token', 'owner_pid', 'base', 'candidate', 'base_source',
+                 'candidate_source', 'revision', 'timeout', 'trace_limit', 'recorder',
+                 'trace', 'phase', 'cancelled', 'terminal', 'status', 'finished_at',
+                 'condition', 'sides', 'launched', 'probes', 'evidence', 'recording_valid',
+                 'spool_dir', 'promoted')
+
+    def __init__(self, check_id, token, owner_pid, base, candidate, base_source,
+                 candidate_source, revision, timeout, trace_limit, spool_dir):
+        self.id = check_id
+        self.token = token
+        self.owner_pid = owner_pid
+        self.base = base
+        self.candidate = candidate
+        self.base_source = base_source
+        self.candidate_source = candidate_source
+        self.revision = revision
+        self.timeout = timeout
+        self.trace_limit = trace_limit
+        self.recorder = None
+        self.trace = _TraceStore(trace_limit, spool_dir)
+        self.spool_dir = spool_dir
+        # recording -> probing -> terminal; a check never replays before the
+        # single recording has terminated, so every probe gets the full trace.
+        self.phase = 'recording'
+        self.cancelled = False
+        self.terminal = False
+        self.status = None
+        self.finished_at = None
+        self.condition = threading.Condition()
+        self.sides = ['control', 'trial']
+        self.launched = set()
+        self.probes = {}
+        self.evidence = {'control': None, 'trial': None}
+        self.recording_valid = False
+        self.promoted = False
+
+    def source_of(self, side):
+        return self.base_source if side == 'control' else self.candidate_source
+
+    def take_side(self, side):
+        if side in self.sides:
+            self.sides.remove(side)
 
 
 def _atomic_bytes(path, data):
@@ -1204,6 +1577,9 @@ class _Broker:
         self.order = 0
         self.queue = deque()
         self.probes = []
+        # Check state is in-memory only; sweep any trace spool a previous
+        # broker was hard-killed before it could remove.
+        self._sweep_orphan_checks()
         self.generations = {item['ident']: item for item in self._load_generations()}
         self.active = self._load_active()
         if self.active not in self.generations:
@@ -1211,8 +1587,22 @@ class _Broker:
         self.limit = self._load_limit()
         self.source = None
         self.publishing = None
+        # Release-check machinery.  Check state lives only in the live broker:
+        # handles need not survive a service restart.
+        self.checks = {}
+        self.recorders = []
+        self.server = None
 
     # -- persisted release state -------------------------------------------
+
+    def _sweep_orphan_checks(self):
+        try:
+            names = os.listdir(self.root)
+        except OSError:
+            return
+        for name in names:
+            if name.startswith('check-'):
+                shutil.rmtree(self.root / name, ignore_errors=True)
 
     def _load_generations(self):
         try:
@@ -1250,7 +1640,17 @@ class _Broker:
         for request in self.requests.values():
             if request.release == ident and not request.terminal:
                 return True
+        for check in self.checks.values():
+            if not check.terminal and ident in (check.base, check.candidate):
+                return True
         return False
+
+    def staged_generation(self):
+        """The single successfully staged candidate, if any."""
+        for ident, generation in self.generations.items():
+            if generation.get('staged'):
+                return ident
+        return None
 
     def quota_usage(self):
         """Stored payload bytes plus the still-unstored part of a reservation."""
@@ -1263,7 +1663,8 @@ class _Broker:
         """Drop generations no unfinished request still needs."""
         retired = []
         for ident, generation in list(self.generations.items()):
-            if ident == self.active or self.in_use(ident):
+            # The active generation and the staged candidate are always kept.
+            if ident == self.active or generation.get('staged') or self.in_use(ident):
                 continue
             del self.generations[ident]
             source = generation.get('source')
@@ -1283,6 +1684,15 @@ class _Broker:
             return str(self.root / source)
         return None
 
+    def generation_source(self, ident):
+        generation = self.generations.get(ident)
+        if generation is None:
+            return None
+        source = generation.get('source')
+        if isinstance(source, str):
+            return str(self.root / source)
+        return None
+
     # -- publishing --------------------------------------------------------
 
     def _publish_start(self, message):
@@ -1292,6 +1702,7 @@ class _Broker:
             byte_limit = _release_limit(message.get('byte_limit'))
             token = message.get('token')
             owner_pid = message.get('owner_pid')
+            stage = bool(message.get('stage'))
             if not isinstance(token, str) or not token:
                 raise ValueError('invalid publish token')
             if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
@@ -1304,6 +1715,12 @@ class _Broker:
         if self.publishing is not None:
             return {'ok': False, 'kind': 'runtime',
                     'message': 'another release publish is in progress'}
+        if stage and self.active is None:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'cannot stage a candidate before the first release is active'}
+        if stage and self.staged_generation() is not None:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'a staged release candidate already exists'}
         # ``_release_limit`` already checks the 2 bytes..32 MiB range; here
         # only the once-fixed value of this particular pool matters.
         if self.limit is not None and byte_limit != self.limit:
@@ -1323,7 +1740,7 @@ class _Broker:
         self.publishing = {'token': token, 'owner_pid': owner_pid,
                            'started': now, 'manifest_size': manifest_size,
                            'program_size': program_size, 'byte_limit': byte_limit,
-                           'inflight': manifest_size + program_size}
+                           'inflight': manifest_size + program_size, 'stage': stage}
         self.source = source
         # The limit is fixed by the first successful publish, so keep track of
         # a still-uninstalled attempt without writing it until it succeeds.
@@ -1368,10 +1785,18 @@ class _Broker:
         except OSError as error:
             return {'ok': False, 'kind': 'value',
                     'message': f'release payload could not be installed: {error}'}
+        stage = bool(publishing.get('stage'))
+        if stage and self.staged_generation() is not None:
+            shutil.rmtree(target, ignore_errors=True)
+            self.publishing = None
+            self.source = None
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'a staged release candidate already exists'}
         generation = {'ident': ident, 'source': source,
-                      'versions': sorted(parsed)}
+                      'versions': sorted(parsed), 'staged': stage}
         self.generations[ident] = generation
-        self.active = ident
+        if not stage:
+            self.active = ident
         self.publishing = None
         self.source = None
         self.limit = publishing['byte_limit']
@@ -1448,9 +1873,154 @@ class _Broker:
             return self._publish_progress(message)
         if operation == 'active_release':
             return self._active_release()
+        if operation == 'discard_staged':
+            return self._discard_staged(message)
+        if operation == 'submit_release_check':
+            return self._submit_release_check(message)
+        if operation == 'check_cancel':
+            return self._check_cancel(message)
+        if operation == 'promote':
+            return self._promote(message)
+        if operation in ('check_result',):
+            raise AssertionError('check_result is handled by the server loop')
         if operation == 'result':
             raise AssertionError('result is handled by the server loop')
         return {'ok': False, 'kind': 'error', 'message': 'unknown pool operation'}
+
+    # -- staged candidates -------------------------------------------------
+
+    def _discard_staged(self, message):
+        candidate = message.get('candidate')
+        generation = self.generations.get(candidate) if isinstance(candidate, str) else None
+        if generation is None or not generation.get('staged'):
+            return {'ok': False, 'kind': 'value',
+                    'message': 'unknown staged release candidate'}
+        for check in self.checks.values():
+            if not check.terminal and check.candidate == candidate:
+                return {'ok': False, 'kind': 'runtime',
+                        'message': 'staged candidate is still used by a release check'}
+        del self.generations[candidate]
+        source = generation.get('source')
+        if isinstance(source, str):
+            shutil.rmtree(self.root / source, ignore_errors=True)
+        self.persist()
+        return {'ok': True}
+
+    # -- release checks ----------------------------------------------------
+
+    def _submit_release_check(self, message):
+        try:
+            candidate = message.get('candidate')
+            revision = message.get('revision')
+            record = _record_command(message.get('record'))
+            trace_limit = _trace_limit_value(message.get('trace_limit'))
+            timeout = _check_timeout_value(message.get('timeout'))
+            owner_pid = message.get('owner_pid')
+            token = message.get('token')
+            if not isinstance(candidate, str) or not candidate:
+                raise ValueError('invalid candidate identifier')
+            if not isinstance(revision, str) or not revision:
+                raise ValueError('invalid revision')
+            if not isinstance(owner_pid, int) or isinstance(owner_pid, bool) or owner_pid <= 0:
+                raise ValueError('invalid owner pid')
+            if not isinstance(token, str) or not token:
+                raise ValueError('invalid request token')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        if self.slots < 2:
+            return {'ok': False, 'kind': 'value',
+                    'message': 'release checks require a pool with at least two slots'}
+        staged = self.generations.get(candidate)
+        if staged is None or not staged.get('staged'):
+            return {'ok': False, 'kind': 'value',
+                    'message': 'unknown staged release candidate'}
+        if self.active is None or self.active not in self.generations:
+            return {'ok': False, 'kind': 'runtime', 'message': 'pool has no active release'}
+        base = self.generations[self.active]
+        base_versions = set(base.get('versions', ()))
+        candidate_versions = set(staged.get('versions', ()))
+        if revision not in base_versions or revision not in candidate_versions:
+            return {'ok': False, 'kind': 'value',
+                    'message': f'revision {revision!r} must exist in both release generations'}
+        now = time.monotonic()
+        self.cleanup_owners(now)
+        if any(not check.terminal for check in self.checks.values()):
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'a release check is already in progress'}
+        unfinished = sum(1 for req in self.requests.values() if not req.terminal)
+        unfinished += sum(1 for check in self.checks.values() if not check.terminal)
+        if unfinished >= _MAX_REQUESTS:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': f'pool already has {_MAX_REQUESTS} unfinished requests'}
+        check_id = uuid.uuid4().hex
+        spool_dir = self.root / ('check-' + check_id)
+        try:
+            os.mkdir(spool_dir, 0o700)
+        except OSError:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': 'could not allocate release-check storage'}
+        check = _ReleaseCheck(
+            check_id, token, owner_pid, self.active, candidate,
+            self.generation_source(self.active), self.generation_source(candidate),
+            revision, timeout, trace_limit, spool_dir)
+        try:
+            process = subprocess.Popen(
+                list(record), cwd=str(self.root),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True)
+        except OSError:
+            shutil.rmtree(spool_dir, ignore_errors=True)
+            return {'ok': False, 'kind': 'value',
+                    'message': 'could not launch the recording command'}
+        os.set_blocking(process.stdout.fileno(), False)
+        recorder = _Recorder(check, process, now, now + timeout)
+        check.recorder = recorder
+        self.checks[check_id] = check
+        self.recorders.append(recorder)
+        if self.server is not None:
+            self.server.add_reader(process.stdout, lambda fd, c=check: self._read_recorder(c, fd))
+        return {'ok': True, 'check': check_id}
+
+    def _lookup_check(self, message):
+        check = self.checks.get(message.get('check'))
+        if check is None or message.get('token') != check.token:
+            raise KeyError('unknown release check')
+        return check
+
+    def _check_cancel(self, message):
+        try:
+            check = self._lookup_check(message)
+        except KeyError as error:
+            return {'ok': False, 'kind': 'error', 'message': error.args[0]}
+        if check.terminal or check.cancelled:
+            return {'ok': True, 'accepted': False}
+        check.cancelled = True
+        self._abort_check(check)
+        return {'ok': True, 'accepted': True}
+
+    def _promote(self, message):
+        try:
+            check = self._lookup_check(message)
+        except KeyError as error:
+            return {'ok': False, 'kind': 'error', 'message': error.args[0]}
+        # Order matters: an unfinished/non-approved check is ``unverified``
+        # before any staleness is considered.
+        if not check.terminal or check.status != 'approved':
+            return {'ok': False, 'kind': 'gate', 'reason': 'unverified'}
+        if self.active != check.base:
+            return {'ok': False, 'kind': 'gate', 'reason': 'stale_base'}
+        generation = self.generations.get(check.candidate)
+        if generation is None or not generation.get('staged'):
+            return {'ok': False, 'kind': 'gate', 'reason': 'stale_candidate'}
+        previous = self.active
+        generation['staged'] = False
+        self.active = check.candidate
+        check.promoted = True
+        self.persist()
+        # The displaced generation stays until its in-flight localizations end.
+        self.prune()
+        return {'ok': True, 'release': check.candidate, 'previous': previous}
+
 
     def _accept(self, message, release, source):
         try:
@@ -1616,14 +2186,19 @@ class _Broker:
         return reply    # -- scheduling ---------------------------------------------------------
 
     def occupied(self):
+        # Only replay probes hold test-resource slots; recorders never do.
         return len(self.probes)
 
     def assign_waiters(self, now):
         while self.occupied() < self.slots and self.queue:
-            request_id = self.queue.popleft()
-            request = self.requests.get(request_id)
+            entry = self.queue.popleft()
+            if isinstance(entry, tuple) and entry and entry[0] == 'check':
+                self._assign_check(entry, now)
+                continue
+            request = self.requests.get(entry)
             if request is None or request.terminal or request.cancelled:
-                request.pending = False
+                if request is not None:
+                    request.pending = False
                 continue
             if request.probe is not None or not request.pending:
                 continue
@@ -1638,6 +2213,17 @@ class _Broker:
                 continue
             request.pending = False
             self.launch(request, revision, now)
+
+    def _assign_check(self, entry, now):
+        _tag, check_id, side = entry
+        check = self.checks.get(check_id)
+        if check is None or check.terminal or check.cancelled:
+            return
+        if check.phase != 'probing' or side not in check.sides or side in check.launched:
+            return
+        if check.probes.get(side) is not None:
+            return
+        self.launch_check_probe(check, side, now)
 
     def next_revision(self, request):
         if request.rollback is not None:
@@ -1710,12 +2296,459 @@ class _Broker:
                 f"sys.argv = [{program!r}, {manifest!r}, revision]\n"
                 f"runpy.run_path({program!r}, run_name='__main__')\n")
 
+    # -- release-check lifecycle -------------------------------------------
+
+    def _read_recorder(self, check, fd):
+        """Drain one recorder stdout chunk into the check's trace store."""
+        raw_fd = fd.fileno()
+        if check.terminal or check.recorder is None:
+            self._drain_fd(raw_fd)
+            return
+        trace = check.trace
+        try:
+            chunk = os.read(raw_fd, 65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            check.recorder.stdout_done = True
+            return
+        if not chunk:
+            check.recorder.stdout_done = True
+            return
+        if trace.over_limit:
+            # Keep the pipe drained so the process is not blocked by a full
+            # pipe; the bytes past trace_limit are retained nowhere.
+            return
+        accepted = trace.handle(chunk)
+        if not accepted:
+            # The stream crossed trace_limit: terminate the recorder and any
+            # replay probes already running for this check.
+            self._abort_check(check)
+
+    @staticmethod
+    def _drain_fd(fd):
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    return
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            return
+
+    def _drain_recorder_into(self, check, fd):
+        """Read the recorder pipe to EOF, charging bytes against the trace."""
+        trace = check.trace
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            if not chunk:
+                return
+            if trace.over_limit:
+                continue
+            if not trace.handle(chunk):
+                self._abort_check(check)
+
+    def poll_recorders(self, now):
+        table = _proc_table(self.proc_root)
+        for recorder in list(self.recorders):
+            check = recorder.check
+            if check.terminal:
+                if recorder in self.recorders:
+                    self.recorders.remove(recorder)
+                continue
+            members = _group_members(recorder.leader, table)
+            if recorder.phase == 'running':
+                if check.cancelled:
+                    self._begin_stop_recorder(recorder, 'cancel', now, members)
+                elif recorder.process.poll() is not None:
+                    recorder.status = recorder.process.returncode
+                    self._begin_stop_recorder(recorder, 'exit', now, members)
+                elif now >= recorder.deadline:
+                    self._begin_stop_recorder(recorder, 'timeout', now, members)
+            elif recorder.phase == 'stopping':
+                if not members:
+                    self.finalize_recorder(recorder)
+                elif now >= recorder.term_deadline:
+                    self._signal(recorder.leader, signal.SIGKILL)
+                    recorder.phase = 'killing'
+                    recorder.kill_deadline = now + _KILL_WAIT
+            elif recorder.phase == 'killing':
+                if not members:
+                    self.finalize_recorder(recorder)
+                elif now >= recorder.kill_deadline:
+                    self._signal(recorder.leader, signal.SIGKILL)
+                    recorder.kill_deadline = now + 1.0
+
+    def _begin_stop_recorder(self, recorder, reason, now, members):
+        recorder.reason = reason
+        recorder.phase = 'stopping'
+        recorder.term_deadline = now + _TERM_GRACE
+        if not members:
+            self.finalize_recorder(recorder)
+        else:
+            self._signal(recorder.leader, signal.SIGTERM)
+
+    def finalize_recorder(self, recorder):
+        try:
+            recorder.process.poll()
+        except OSError:
+            pass
+        check = recorder.check
+        if recorder in self.recorders:
+            self.recorders.remove(recorder)
+        if check.terminal:
+            if not check.probes and check.recorder is None:
+                self._cleanup_check_files(check)
+            return
+        check.recorder = None
+        trace = check.trace
+        # Absorb any final bytes still buffered in the recorder pipe before
+        # judging the recording (a normal exit may race the EOF notification).
+        if not recorder.stdout_done:
+            self._drain_recorder_into(check, recorder.process.stdout.fileno())
+            recorder.stdout_done = True
+        if self.server is not None:
+            self.server.remove_reader(recorder.process.stdout)
+        try:
+            recorder.process.stdout.close()
+        except OSError:
+            pass
+        trace.finish()
+        valid = (not check.cancelled and recorder.reason == 'exit'
+                 and recorder.status == 0 and not trace.over_limit
+                 and trace.total > 0)
+        if not valid:
+            check.recording_valid = False
+            # An invalid recording can never be verified; probes that already
+            # launched (over-limit case) are stopped with the rest.
+            self._finish_check(check, 'inconclusive')
+            return
+        check.recording_valid = True
+        check.phase = 'probing'
+        # Both replay probes enter the shared FIFO behind whatever ordinary
+        # probes were already queued; they each take one real slot.
+        check.sides = ['control', 'trial']
+        self.queue.append(('check', check.id, 'control'))
+        self.queue.append(('check', check.id, 'trial'))
+        self.assign_waiters(time.monotonic())
+
+    def launch_check_probe(self, check, side, now):
+        source = check.source_of(side)
+        if source is None:
+            # The side never started: its evidence stays None per contract.
+            check.evidence[side] = None
+            check.take_side(side)
+            self._maybe_finish_from_probes(check)
+            return
+        args = [sys.executable, '-B', '-c', self._release_script(source), check.revision]
+        env = dict(os.environ)
+        env['REGRESSION_RELEASE_CHECK'] = '1'
+        trace = check.trace
+        read_fd = write_fd = None
+        spool_handle = None
+        try:
+            if trace.spool_path is not None:
+                # Give the child its own read end via pass_fds; the parent
+                # closes its copy so the child sees EOF after the whole spool.
+                spool_handle = open(trace.spool_path, 'rb')
+                read_fd = spool_handle.fileno()
+                process = subprocess.Popen(
+                    args, cwd=str(self.root), stdin=read_fd,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=env, start_new_session=True, close_fds=True,
+                    pass_fds=(read_fd,))
+            else:
+                read_fd, write_fd = os.pipe()
+                process = subprocess.Popen(
+                    args, cwd=str(self.root), stdin=read_fd,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    env=env, start_new_session=True, close_fds=True,
+                    pass_fds=(read_fd,))
+        except OSError:
+            if spool_handle is not None:
+                spool_handle.close()
+            if read_fd is not None and trace.spool_path is None:
+                os.close(read_fd)
+            if write_fd is not None:
+                os.close(write_fd)
+            # The probe never started: its evidence stays None.
+            check.evidence[side] = None
+            check.take_side(side)
+            self._maybe_finish_from_probes(check)
+            return
+        # The parent only needs the write end (memory mode) or neither end.
+        if spool_handle is not None:
+            spool_handle.close()
+        if read_fd is not None and trace.spool_path is None:
+            os.close(read_fd)
+        os.set_blocking(process.stdout.fileno(), False)
+        probe = _Probe(None, check.revision, -1, process, now,
+                       now + check.timeout, check=check, side=side)
+        check.probes[side] = probe
+        check.launched.add(side)
+        check.take_side(side)
+        self.probes.append(probe)
+        if self.server is not None:
+            self.server.add_reader(
+                process.stdout,
+                lambda fd, c=check, s=side: self._read_check_stdout(c, s, fd))
+        if write_fd is not None:
+            # In-memory trace: pump exactly the recorded bytes through the
+            # pipe.  One memoryview over the retained trace buffer is the only
+            # extra user-space copy; closing the write end delivers EOF.
+            stdin_file = os.fdopen(write_fd, 'wb', buffering=0)
+            os.set_blocking(write_fd, False)
+            probe.stdin_view = memoryview(trace.memory)
+            probe.stdin_file = stdin_file
+            if self.server is not None:
+                self.server.add_writer(
+                    stdin_file,
+                    lambda fd, c=check, s=side: self._pump_check_stdin(c, s, fd))
+            else:
+                stdin_file.close()
+
+    def _pump_check_stdin(self, check, side, fd):
+        raw_fd = fd.fileno()
+        if check.terminal or check.cancelled:
+            self._close_writer(fd)
+            return
+        probe = check.probes.get(side)
+        if probe is None:
+            self._close_writer(fd)
+            return
+        payload = probe.stdin_view
+        try:
+            if not payload:
+                self._close_writer(fd)
+                return
+            written = os.write(raw_fd, payload[:65536])
+            if written <= 0:
+                self._close_writer(fd)
+                return
+            probe.stdin_view = payload[written:]
+            if not probe.stdin_view:
+                self._close_writer(fd)
+        except (BrokenPipeError, ConnectionResetError):
+            # The probe exited early (for example after a partial read); drop
+            # the rest of its input without disturbing the other side.
+            self._close_writer(fd)
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            self._close_writer(fd)
+
+    def _close_writer(self, fd):
+        if self.server is not None:
+            self.server.remove_writer(fd)
+        try:
+            fd.close()
+        except OSError:
+            pass
+
+    def _read_check_stdout(self, check, side, fd):
+        raw_fd = fd.fileno()
+        probe = check.probes.get(side)
+        if probe is None or check.terminal:
+            self._drain_fd(raw_fd)
+            return
+        try:
+            chunk = os.read(raw_fd, 65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            probe.stdio_done = True
+            return
+        if not chunk:
+            probe.stdio_done = True
+            return
+        if len(probe.stdout_buf) >= _RECEIPT_MAX_BYTES:
+            probe.output_limit = True
+            return
+        room = _RECEIPT_MAX_BYTES - len(probe.stdout_buf)
+        probe.stdout_buf.extend(chunk[:room])
+        if len(chunk) > room:
+            probe.output_limit = True
+
+    def finalize_check_probe(self, probe):
+        try:
+            probe.process.poll()
+        except OSError:
+            pass
+        if probe in self.probes:
+            self.probes.remove(probe)
+        check = probe.check
+        check.probes.pop(probe.side, None)
+        # Close any stdin pump still attached to an early-exiting probe.
+        if probe.stdin_file is not None:
+            self._close_writer(probe.stdin_file)
+            probe.stdin_file = None
+            probe.stdin_view = None
+        if not probe.stdio_done:
+            self._drain_fd(probe.process.stdout.fileno())
+            probe.stdio_done = True
+        if self.server is not None:
+            self.server.remove_reader(probe.process.stdout)
+        try:
+            probe.process.stdout.close()
+        except OSError:
+            pass
+        if check.terminal:
+            if not check.probes and check.recorder is None:
+                self._cleanup_check_files(check)
+            return
+        state = 'timeout' if probe.reason == 'timeout' else self._classify(probe.status)
+        receipt_bytes, digest = self._parse_receipt(probe)
+        check.evidence[probe.side] = ProbeEvidence(
+            state, receipt_bytes, digest, output_limit=probe.output_limit)
+        self._maybe_finish_from_probes(check)
+
+    def _parse_receipt(self, probe):
+        if probe.output_limit:
+            return None, None
+        raw = bytes(probe.stdout_buf)
+        if not raw:
+            return None, None
+        try:
+            receipt = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            return None, None
+        if not isinstance(receipt, dict):
+            return None, None
+        count = receipt.get('bytes')
+        digest = receipt.get('sha256')
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            count = None
+        if not isinstance(digest, str) or len(digest) != 64:
+            digest = None
+        elif any(ch not in '0123456789abcdef' for ch in digest):
+            digest = None
+        return count, digest
+
+    def _maybe_finish_from_probes(self, check):
+        if check.terminal or check.phase != 'probing':
+            return
+        # Every side that could launch has produced evidence (or failed to
+        # launch); a side still queued or running keeps the check open.
+        if check.probes or check.sides:
+            return
+        status = self._verdict(check)
+        self._finish_check(check, status)
+
+    def _verdict(self, check):
+        if not check.recording_valid:
+            return 'inconclusive'
+        trace = check.trace
+        control = check.evidence['control']
+        trial = check.evidence['trial']
+        if control is None or trial is None:
+            return 'inconclusive'
+        matches = (
+            control.bytes == trace.total and control.sha256 == trace.sha.hexdigest()
+            and trial.bytes == trace.total and trial.sha256 == trace.sha.hexdigest())
+        if not matches or control.result != 'pass':
+            return 'inconclusive'
+        if trial.result == 'pass':
+            return 'approved'
+        if trial.result == 'fail':
+            return 'regressed'
+        return 'inconclusive'
+
+    def _abort_check(self, check):
+        """Stop every process still owned by a check (recorder + probes)."""
+        if check.recorder is not None and check.recorder.phase == 'running':
+            self._signal(check.recorder.leader, signal.SIGTERM)
+            check.recorder.phase = 'stopping'
+            check.recorder.term_deadline = time.monotonic() + _TERM_GRACE
+            check.recorder.reason = check.recorder.reason or 'cancel'
+        for probe in list(check.probes.values()):
+            # Closing stdin unblocks a probe parked on a full input pipe.
+            if probe.stdin_file is not None:
+                self._close_writer(probe.stdin_file)
+                probe.stdin_file = None
+                probe.stdin_view = None
+            if probe.phase == 'running':
+                probe.abandoned = True
+                probe.reason = probe.reason or 'cancel'
+                self._signal(probe.leader, signal.SIGTERM)
+                probe.phase = 'stopping'
+                probe.term_deadline = time.monotonic() + _TERM_GRACE
+
+    def _finish_check(self, check, status):
+        if check.terminal:
+            return
+        check.terminal = True
+        check.status = status
+        check.phase = 'terminal'
+        check.finished_at = time.monotonic()
+        # Remove any still-queued probe entries for this check.
+        self.queue = deque(entry for entry in self.queue
+                           if not (isinstance(entry, tuple) and entry
+                                   and entry[0] == 'check' and entry[1] == check.id))
+        # Reap anything still running so its slot is freed promptly.  The
+        # spool is removed only after the last probe process is reaped, so a
+        # running child never loses its input file mid-read.
+        self._abort_check(check)
+        if not check.probes and check.recorder is None:
+            self._cleanup_check_files(check)
+        with check.condition:
+            check.condition.notify_all()
+        self.prune()
+
+    def _cleanup_check_files(self, check):
+        check.trace.cleanup()
+        try:
+            shutil.rmtree(check.spool_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+    def check_result_reply(self, message):
+        try:
+            check = self._lookup_check(message)
+        except KeyError as error:
+            return {'ok': False, 'kind': 'error', 'message': error.args[0]}
+        if not check.terminal:
+            return None
+        if check.cancelled:
+            return {'ok': True, 'kind': 'cancelled'}
+        trace = check.trace
+        reply = {
+            'ok': True, 'kind': 'release_check', 'status': check.status,
+            'base': check.base, 'candidate': check.candidate,
+            'revision': check.revision,
+            'trace_bytes': trace.total if check.recording_valid else None,
+            'sha256': trace.sha.hexdigest() if check.recording_valid else None,
+            'peak_buffer_bytes': trace.peak_buffer,
+            'peak_spool_bytes': trace.peak_spool,
+        }
+        for side in ('control', 'trial'):
+            evidence = check.evidence[side]
+            if evidence is None:
+                reply[side] = None
+            else:
+                reply[side] = {'result': evidence.result, 'bytes': evidence.bytes,
+                               'sha256': evidence.sha256,
+                               'output_limit': evidence.output_limit}
+        return reply
+
     # -- probe lifecycle ----------------------------------------------------
 
     def poll_probes(self, now):
         table = _proc_table(self.proc_root)
         members = {probe.leader: _group_members(probe.leader, table) for probe in self.probes}
         for probe in list(self.probes):
+            is_check = probe.check is not None
+            if is_check and probe.phase == 'running' and not probe.abandoned and now < probe.deadline:
+                # A normally running check probe waits for its receipt pipe to
+                # reach EOF before finalisation; cancellation and its timeout
+                # still take effect below, even when the probe writes nothing.
+                if not probe.stdio_done and probe.process.poll() is None:
+                    continue
             if probe.phase == 'running':
                 if probe.abandoned:
                     self._begin_stop(probe, 'cancel', None, now, members[probe.leader])
@@ -1762,6 +2795,9 @@ class _Broker:
             pass
         if probe in self.probes:
             self.probes.remove(probe)
+        if probe.check is not None:
+            self.finalize_check_probe(probe)
+            return
         request = probe.request
         request.probe = None
         if request.terminal:
@@ -1866,10 +2902,22 @@ class _Broker:
                 self.finish_cancelled(request)
             else:
                 request.probe.abandoned = True
+        # A vanished check owner cancels the check; the bound generations and
+        # any evidence already gathered stay until the processes are reaped.
+        for check in list(self.checks.values()):
+            if check.terminal or check.cancelled:
+                continue
+            info = _proc_info(check.owner_pid, self.proc_root)
+            if _running_state(info):
+                continue
+            check.cancelled = True
+            self._abort_check(check)
 
     def terminate(self):
         for probe in self.probes:
             self._signal(probe.leader, signal.SIGKILL)
+        for recorder in self.recorders:
+            self._signal(recorder.leader, signal.SIGKILL)
 
     def expire(self, now):
         for request_id, request in list(self.requests.items()):
@@ -1878,10 +2926,18 @@ class _Broker:
                 with request.condition:
                     request.condition.notify_all()
                 del self.requests[request_id]
+        for check_id, check in list(self.checks.items()):
+            if (check.terminal and check.finished_at is not None
+                    and now - check.finished_at > _CHECK_FINISHED_TTL):
+                with check.condition:
+                    check.condition.notify_all()
+                del self.checks[check_id]
 
     def has_work(self):
         return (bool(self.probes) or self.publishing is not None
-                or any(not req.terminal for req in self.requests.values()))
+                or bool(self.recorders)
+                or any(not req.terminal for req in self.requests.values())
+                or any(not check.terminal for check in self.checks.values()))
 
     def next_wakeup(self, now):
         wakeups = []
@@ -1892,7 +2948,14 @@ class _Broker:
                 wakeups.append(probe.term_deadline)
             elif probe.phase == 'killing':
                 wakeups.append(probe.kill_deadline)
-        if self.probes:
+        for recorder in self.recorders:
+            if recorder.phase == 'running':
+                wakeups.append(recorder.deadline)
+            elif recorder.phase == 'stopping':
+                wakeups.append(recorder.term_deadline)
+            elif recorder.phase == 'killing':
+                wakeups.append(recorder.kill_deadline)
+        if self.probes or self.recorders:
             wakeups.append(now + 0.02)
         if wakeups:
             return max(0.0, min(wakeups) - now)
@@ -1905,10 +2968,37 @@ class _Server:
         capacity_file = root / '.capacity'
         self.root = root
         self.broker = _Broker(root, int(capacity_file.read_text(encoding='ascii').strip()))
+        self.broker.server = self
         self.connections = {}
         self.waiters = []
+        # Non-blocking pipe fds feeding release-check traffic: fd -> callback.
+        self.readers = {}
+        self.writers = {}
         self.last_activity = time.monotonic()
         self.stop = False
+
+    def add_reader(self, fd, callback):
+        self.readers[fd.fileno()] = (fd, callback)
+
+    @staticmethod
+    def _key(fd):
+        try:
+            return fd.fileno()
+        except (OSError, ValueError):
+            return None
+
+    def remove_reader(self, fd):
+        key = self._key(fd)
+        if key is not None:
+            self.readers.pop(key, None)
+
+    def add_writer(self, fd, callback):
+        self.writers[fd.fileno()] = (fd, callback)
+
+    def remove_writer(self, fd):
+        key = self._key(fd)
+        if key is not None:
+            self.writers.pop(key, None)
 
     def serve(self):
         path = self.root / '.control.sock'
@@ -1925,6 +3015,7 @@ class _Server:
             while not self.stop:
                 now = time.monotonic()
                 self.broker.cleanup_owners(now)
+                self.broker.poll_recorders(now)
                 self.broker.poll_probes(now)
                 self.broker.assign_waiters(now)
                 self.broker.expire(now)
@@ -1936,16 +3027,49 @@ class _Server:
                     deadlines = [deadline for _, _, deadline in self.waiters if deadline is not None]
                     if deadlines:
                         timeout = min(timeout, max(0.0, min(deadlines) - now))
+                watch_read = [listener, *self.connections,
+                              *(fd for fd, _cb in self.readers.values())]
+                watch_write = [fd for fd, _cb in self.writers.values()]
                 try:
-                    readable, _, _ = select.select([listener, *self.connections], [], [], min(timeout, 1.0))
+                    readable, writable, _ = select.select(
+                        watch_read, watch_write, [], min(timeout, 1.0))
                 except InterruptedError:
+                    continue
+                except OSError:
                     continue
                 if listener in readable:
                     self.accept(listener)
-                for connection in [c for c in readable if c is not listener]:
-                    self.read_connection(connection)
+                for fd in list(readable):
+                    if fd is listener:
+                        continue
+                    if fd in self.connections:
+                        self.read_connection(fd)
+                    else:
+                        entry = self.readers.get(fd.fileno())
+                        if entry is not None:
+                            try:
+                                entry[1](fd)
+                            except OSError:
+                                self.remove_reader(fd)
+                for fd in list(writable):
+                    entry = self.writers.get(fd.fileno())
+                    if entry is not None:
+                        try:
+                            entry[1](fd)
+                        except OSError:
+                            self.remove_writer(fd)
         finally:
             self.broker.terminate()
+            for fd, _callback in list(self.readers.values()):
+                try:
+                    fd.close()
+                except OSError:
+                    pass
+            for fd, _callback in list(self.writers.values()):
+                try:
+                    fd.close()
+                except OSError:
+                    pass
             for connection in list(self.connections):
                 try:
                     connection.close()
@@ -2027,6 +3151,26 @@ class _Server:
                 deadline = None
             self.waiters.append((connection, message, deadline))
             return
+        if message.get('op') == 'check_result':
+            reply = self.broker.check_result_reply(message)
+            if reply is not None:
+                self.reply(connection, reply)
+                return
+            wait_timeout = message.get('wait_timeout')
+            if wait_timeout is not None:
+                if isinstance(wait_timeout, bool) or not isinstance(wait_timeout, (int, float)) or wait_timeout < 0:
+                    self.reply(connection, {'ok': False, 'kind': 'value',
+                                            'message': 'wait_timeout must be non-negative or None'})
+                    return
+                deadline = time.monotonic() + float(wait_timeout)
+                if float(wait_timeout) == 0:
+                    self.reply(connection, {'ok': False, 'kind': 'wait_timeout',
+                                            'message': 'timed out waiting for release-check result'})
+                    return
+            else:
+                deadline = None
+            self.waiters.append((connection, message, deadline))
+            return
         try:
             reply = self.broker.handle(message)
         except Exception as error:  # noqa: BLE001 - keep the broker serving
@@ -2039,12 +3183,17 @@ class _Server:
         for connection, message, deadline in self.waiters:
             if connection not in self.connections:
                 continue
-            reply = self.broker.result_reply(message)
+            if message.get('op') == 'check_result':
+                reply = self.broker.check_result_reply(message)
+                timeout_message = 'timed out waiting for release-check result'
+            else:
+                reply = self.broker.result_reply(message)
+                timeout_message = 'timed out waiting for localization result'
             if reply is not None:
                 self.reply(connection, reply)
             elif deadline is not None and now >= deadline:
                 self.reply(connection, {'ok': False, 'kind': 'wait_timeout',
-                                        'message': 'timed out waiting for localization result'})
+                                        'message': timeout_message})
             else:
                 remaining.append((connection, message, deadline))
         self.waiters = remaining

@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 
 from demo import exercise
 from regression import (Cancelled, Evidence, Inconclusive, ProbePool, ProbeHandle,
-                        ReleaseStorageFull, Rollback, locate, plan_rollback)
+                        ReleaseGateDenied, ReleaseStorageFull, Rollback, locate,
+                        plan_rollback)
 
 
 class RegressionTests(unittest.TestCase):
@@ -457,3 +458,195 @@ class RollbackPoolTests(unittest.TestCase):
                 handle.result(15)
             self.assertEqual(caught.exception.observations, ())
             release.unlink()
+
+
+# ---------------------------------------------------------------------------
+# Staged releases and active-vs-candidate regression checks
+# ---------------------------------------------------------------------------
+
+CHECK_PROBE_SOURCE = r'''
+import hashlib, json, sys
+data = sys.stdin.buffer.read()
+if data:
+    sys.stdout.write(json.dumps({"bytes": len(data),
+                                  "sha256": hashlib.sha256(data).hexdigest()}))
+    sys.stdout.flush()
+raise SystemExit(0)
+'''
+
+FAIL_PROBE_SOURCE = r'''
+import hashlib, json, sys
+data = sys.stdin.buffer.read()
+sys.stdout.write(json.dumps({"bytes": len(data),
+                              "sha256": hashlib.sha256(data).hexdigest()}))
+raise SystemExit(1)
+'''
+
+
+def check_manifest(tag):
+    return json.dumps({'r1': f'{tag}-1', 'r2': f'{tag}-2'},
+                      sort_keys=True, separators=(',', ':')).encode()
+
+
+def recorder_command(payload):
+    return [sys.executable, '-c',
+            'import sys\nsys.stdout.buffer.write(%r)\n' % payload]
+
+
+class ReleaseCheckTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = TemporaryDirectory()
+        self.temp = Path(self._temp.name)
+        self.pool = ProbePool(self.temp / 'pool', 2)
+        manifest = check_manifest('g0')
+        program = CHECK_PROBE_SOURCE.encode()
+        self.g0 = self.pool.publish_release(
+            Stream(manifest), Stream(program), manifest_size=len(manifest),
+            program_size=len(program), byte_limit=1 << 20)
+        self.program = program
+        self.record = recorder_command(b'check-trace-bytes')
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def stage(self, tag='g1', program=None):
+        data = check_manifest(tag)
+        program = self.program if program is None else program
+        return self.pool.stage_release(
+            Stream(data), Stream(program), manifest_size=len(data),
+            program_size=len(program), byte_limit=1 << 20)
+
+    def test_staging_keeps_active_and_allows_one_candidate(self):
+        self.assertEqual(self.pool.active_release(), self.g0)
+        g1 = self.stage()
+        self.assertEqual(self.pool.active_release(), self.g0)
+        with self.assertRaises(RuntimeError):
+            self.stage('g1b')
+        # Unknown candidate and in-use candidate are rejected distinctly.
+        with self.assertRaises(ValueError):
+            self.pool.discard_staged('not-a-candidate')
+        handle = self.pool.submit_release_check(g1, 'r1', self.record,
+                                                trace_limit=4096)
+        with self.assertRaises(RuntimeError):
+            self.pool.discard_staged(g1)
+        self.assertEqual(handle.result(30).status, 'approved')
+        self.pool.discard_staged(g1)  # quota returned once the check ended
+        with self.assertRaises(ValueError):
+            self.pool.discard_staged(g1)
+
+    def test_approved_regressed_and_inconclusive_verdicts(self):
+        failing = FAIL_PROBE_SOURCE.encode()
+        g1 = self.stage(program=failing)
+        result = self.pool.submit_release_check(
+            g1, 'r1', self.record, trace_limit=4096).result(30)
+        # Control passes with a matching receipt; trial fails -> regressed.
+        self.assertEqual(result.status, 'regressed')
+        self.assertEqual(result.control.result, 'pass')
+        self.assertEqual(result.trial.result, 'fail')
+        self.assertEqual(result.trace_bytes, len(b'check-trace-bytes'))
+        self.assertIsNotNone(result.sha256)
+        self.pool.discard_staged(g1)
+
+        g_pass = self.stage('g1p')
+        approved = self.pool.submit_release_check(
+            g_pass, 'r1', self.record, trace_limit=4096).result(30)
+        self.assertEqual(approved.status, 'approved')
+
+    def test_over_limit_recording_is_unusable_but_pool_recovers(self):
+        g1 = self.stage()
+        handle = self.pool.submit_release_check(
+            g1, 'r1', recorder_command(b'xyz'), trace_limit=2)
+        result = handle.result(30)
+        self.assertEqual(result.status, 'inconclusive')
+        self.assertIsNone(result.trace_bytes)
+        self.assertIsNone(result.sha256)
+        self.assertIsNone(result.control)
+        self.assertIsNone(result.trial)
+        # The next check on the same candidate still runs.
+        again = self.pool.submit_release_check(
+            g1, 'r1', self.record, trace_limit=4096).result(30)
+        self.assertEqual(again.status, 'approved')
+
+    def test_invalid_arguments_start_no_process(self):
+        g1 = self.stage()
+        with self.assertRaises(ValueError):
+            self.pool.submit_release_check(g1, 'r1', self.record, trace_limit=0)
+        with self.assertRaises(ValueError):
+            self.pool.submit_release_check(
+                g1, 'r1', self.record, trace_limit=16 * 1024 * 1024 + 1)
+        with self.assertRaises(ValueError):
+            self.pool.submit_release_check(g1, 'r9', self.record, trace_limit=4096)
+        with self.assertRaises(ValueError):
+            self.pool.submit_release_check('unknown', 'r1', self.record,
+                                           trace_limit=4096)
+        with self.assertRaises(ValueError):
+            self.pool.submit_release_check(g1, 'r1', ['x'] * 33, trace_limit=4096)
+        with self.assertRaises(ValueError):
+            self.pool.submit_release_check(g1, 'r1', self.record,
+                                           trace_limit=4096, timeout=0)
+
+    def test_one_slot_pool_rejects_checks(self):
+        small = ProbePool(self.temp / 'small', 1)
+        manifest = check_manifest('s')
+        small.publish_release(Stream(manifest), Stream(self.program),
+                              manifest_size=len(manifest),
+                              program_size=len(self.program), byte_limit=1 << 20)
+        candidate = small.stage_release(
+            Stream(check_manifest('s1')), Stream(self.program),
+            manifest_size=len(check_manifest('s1')),
+            program_size=len(self.program), byte_limit=1 << 20)
+        with self.assertRaises(ValueError):
+            small.submit_release_check(candidate, 'r1', self.record,
+                                       trace_limit=4096)
+
+    def test_promotion_gate_reasons_and_switch(self):
+        g1 = self.stage()
+        # An unfinished check cannot be promoted.
+        pending = self.pool.submit_release_check(g1, 'r1', self.record,
+                                                 trace_limit=4096)
+        with self.assertRaises(ReleaseGateDenied) as caught:
+            pending.promote()
+        self.assertEqual(caught.exception.reason, 'unverified')
+        approved = pending.result(30)
+        self.assertEqual(approved.status, 'approved')
+
+        # Publishing another generation makes the approved base stale.
+        g2_manifest = check_manifest('g2')
+        g2 = self.pool.publish_release(
+            Stream(g2_manifest), Stream(self.program),
+            manifest_size=len(g2_manifest), program_size=len(self.program),
+            byte_limit=1 << 20)
+        with self.assertRaises(ReleaseGateDenied) as caught:
+            pending.promote()
+        self.assertEqual(caught.exception.reason, 'stale_base')
+        self.assertEqual(self.pool.active_release(), g2)
+
+        # A fresh check binds g2; discarding the candidate makes it stale.
+        rebound = self.pool.submit_release_check(g1, 'r1', self.record,
+                                                 trace_limit=4096)
+        self.assertEqual(rebound.result(30).base, g2)
+        self.pool.discard_staged(g1)
+        with self.assertRaises(ReleaseGateDenied) as caught:
+            rebound.promote()
+        self.assertEqual(caught.exception.reason, 'stale_candidate')
+        self.assertEqual(self.pool.active_release(), g2)
+
+    def test_cancel_raises_cancelled_and_frees_the_check(self):
+        g1 = self.stage()
+        recorder = self.temp / 'blocking_recorder.py'
+        ready = self.temp / 'recorder.ready'
+        recorder.write_text(
+            'from pathlib import Path\n'
+            f'Path({str(ready)!r}).write_text("ready")\n'
+            'import time\ntime.sleep(30)\n')
+        handle = self.pool.submit_release_check(
+            g1, 'r1', [sys.executable, '-B', str(recorder)],
+            trace_limit=4096, timeout=20)
+        wait_for(ready)
+        self.assertTrue(handle.cancel())
+        with self.assertRaises(Cancelled):
+            handle.result(15)
+        # A new check is accepted after the cancelled one terminates.
+        follow = self.pool.submit_release_check(g1, 'r1', self.record,
+                                                trace_limit=4096)
+        self.assertEqual(follow.result(30).status, 'approved')

@@ -104,6 +104,74 @@ scenario: a stalled import, submissions on the old generation, a failed import,
 a successful replacement, and a storage refusal with both generations still
 usable.
 
+## Staged releases and regression checks
+
+`stage_release(manifest, program, *, manifest_size, program_size, byte_limit)`
+imports a candidate generation through the same validation, stream draining,
+single-import lock and storage quota as `publish_release`, but never changes
+`active_release()`. An active generation must already exist. A pool keeps at
+most one successfully staged candidate; staging another while one remains
+raises `RuntimeError`, and the candidate gets its own identifier.
+`discard_staged(candidate)` drops it and returns its quota, raising
+`ValueError` for an unknown candidate and `RuntimeError` while an unfinished
+check still uses it. Ordinary `submit_release` keeps using the active
+generation the whole time.
+
+`submit_release_check(candidate, revision, record, *, trace_limit, timeout=3)`
+accepts one check bound to the generation active at acceptance (the control)
+and the staged candidate (the trial). The trusted `record` command is run
+exactly as supplied to capture a single binary trace; the same bytes are then
+replayed once through each generation's real probe (its own program, manifest
+path and revision, with `REGRESSION_RELEASE_CHECK=1` and the trace on stdin).
+`trace_limit` is an integer from 1 byte to 16 MiB; a pool needs at least two
+slots. Invalid arguments, candidate or revision raise `ValueError` before any
+process starts. At most one check is unfinished per pool, and it counts toward
+the 16 unfinished requests; either limit raises `RuntimeError`. The recorder
+holds no test-resource slot, while each replay probe occupies one ordinary slot
+and queues behind already-waiting ordinary probes.
+
+A recording counts only when the recorder exits 0, emits a non-empty stream
+within `trace_limit`; otherwise the check is `inconclusive` with no trace
+summary. Replay probes print one UTF-8 JSON receipt (at most 1024 bytes) with
+`bytes` and a lowercase-hex `sha256` of what they actually read. Only when both
+receipts match the recorded length and digest *and* the control exits 0 does
+the candidate's exit decide: 0 is `approved`, 1 is `regressed`; anything else
+(including an early probe exit, a missing/mismatched receipt or an output over
+the receipt limit) is `inconclusive`, with the real evidence retained. The
+handle's `result()` returns a `ReleaseCheck` exposing `status`, `base`,
+`candidate`, `revision`, `trace_bytes`, `sha256`, `control`, `trial`, plus
+`peak_buffer_bytes` and `peak_spool_bytes`; `cancel()` raises `Cancelled`.
+Retained user-space trace copies total at most 256 KiB; larger traces spool to
+a file whose total length never exceeds `trace_limit`.
+
+`check_handle.promote()` switches the active release to the tested candidate,
+returning its identifier. It only accepts an `approved` check whose control is
+still the active generation and whose candidate is still staged; otherwise it
+raises `ReleaseGateDenied` (a `RuntimeError` subclass) with reason
+`unverified`, `stale_base` or `stale_candidate`, in that order, leaving both
+releases untouched. Promotion consumes the staging without interrupting
+localizations already bound to earlier generations.
+
+```python
+admin = ProbePool('/var/tmp/regression-pool', 4)
+candidate = admin.stage_release(manifest_stream, program_stream,
+                                manifest_size=len(manifest_bytes),
+                                program_size=len(program_bytes),
+                                byte_limit=8 * 1024 * 1024)
+check = admin.submit_release_check(candidate, 'r7', record_command,
+                                   trace_limit=4 * 1024 * 1024)
+verdict = check.result()
+if verdict.status == 'approved':
+    check.promote()
+```
+
+`python3 -B acceptance_release_check.py release-check` runs the full
+record-replay-promote scenario (partial-read failure, regression, over-limit
+recording, stale-base rejection and a verified switch), and
+`python3 -B acceptance_release_check.py slot-capacity` confirms the replay
+probes compete for the same bounded test-resource slots as ordinary probes.
+
+
 ## Run locally
 
 Python 3.9+ and the standard library. The sample uses eight synthetic releases in a temporary directory.
