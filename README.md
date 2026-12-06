@@ -171,6 +171,70 @@ recording, stale-base rejection and a verified switch), and
 `python3 -B acceptance_release_check.py slot-capacity` confirms the replay
 probes compete for the same bounded test-resource slots as ordinary probes.
 
+## Durable version localizations
+
+`submit_durable(job, bench, revisions, command, lookup, *, timeout=3)` accepts a
+localization that survives both the caller exiting and the pool service being
+hard-killed (`SIGKILL`), as long as the Linux host stays up. Every durable
+order is persisted in the pool directory before its first probe runs, so a
+caller that exits after acceptance never withdraws it; `open_durable(job)` from
+any process sharing the directory returns a handle whose
+`result(wait_timeout=None)` re-connects to the same localization. `job` and
+`bench` are 1–64 ASCII letters, digits, `_` or `-`. A pool holds at most 32
+distinct jobs, counting finished ones; a full pool raises `RuntimeError`.
+Re-submitting a known `job` with identical parameters returns the original
+localization without launching anything, while different parameters for the
+same job or an unknown `open_durable` raise `ValueError`.
+
+The trusted execution `command` follows the same version, ordering and
+wait rules as `submit`: both endpoints are checked first and then the series is
+bisected, sharing the ordinary probe slots and FIFO. Its last argument is the
+version, and its environment carries `REGRESSION_BENCH` plus a pool-wide unique
+`REGRESSION_ATTEMPT_ID`. For any one job, the execution command of a version
+starts at most once. A normally observed exit 0/1 is still pass/fail. The
+separate trusted `lookup` command is used only when no trustworthy 0/1 exists
+(timeout, an odd exit, a launch loss or a service restart while the probe was
+running): after the probe's process group has been cleaned, its last argument
+is that attempt id and it runs with its own positive `timeout`. It may answer
+`missing\n` when the bench cannot book the operation (not executed, or executed
+but unbooked); only an exit 0 whose output is exactly `pass\n` or `fail\n`
+restores that real result. Nothing is ever re-run to distinguish the cases. If
+the attempt still cannot be confirmed, `result()` raises `Inconclusive` with
+the earlier observations and an `unsettled` evidence entry for that version.
+
+A bench hosts at most one unfinished localization or one calibration at a
+time. A new job meeting an occupied bench raises `BenchUnavailable` (a
+`RuntimeError` subclass) with `reason="busy"`. Once a job leaves an
+`unsettled` attempt, its process group is cleaned and the pool-wide slot is
+returned, but the bench stays quarantined and refuses new jobs with
+`reason="quarantined"`; other benches and every ordinary request keep running.
+`recover_bench(bench, job, calibration, *, timeout=3)` accepts only the job that
+caused the current quarantine (otherwise `ValueError`) and reports `busy` while
+a calibration already runs. The trusted calibration command runs exactly as
+supplied, with `REGRESSION_BENCH` in its environment, through the shared slots
+and FIFO. Exit 0 after the group is fully cleaned returns `True` and lifts the
+quarantine; any other real result returns `False` and keeps the bench
+quarantined so the call can be retried. An interrupted service never leaves a
+confirmed calibration behind, so the bench remains quarantined until an
+explicit, fully observed success. Delivered localization results never change
+because of later bench bookkeeping or calibration.
+
+```python
+admin = ProbePool('/var/tmp/regression-pool', 4)
+handle = admin.submit_durable('nightly-42', 'bench-7', revisions,
+                              probe_command, ledger_lookup, timeout=3)
+boundary = handle.result()
+# After a hard broker kill, a different process can take the same job back.
+boundary = ProbePool('/var/tmp/regression-pool', 4).open_durable('nightly-42').result()
+```
+
+`python3 -B acceptance_durable.py durable` runs the real test-bench scenario:
+a broker frozen and killed after a parked probe wrote its ledger receipt,
+cross-process retrieval with the version executed exactly once, an unbooked
+operation that settles `unsettled` and quarantines the bench while ordinary
+work continues, and a failing then successful calibration that releases the
+bench without changing the old job's evidence.
+
 
 ## Run locally
 

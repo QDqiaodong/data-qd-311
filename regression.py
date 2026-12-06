@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -79,6 +80,21 @@ class ReleaseGateDenied(RuntimeError):
 
     def __init__(self, reason):
         super().__init__(f'release promotion denied: {reason}')
+        self.reason = reason
+
+
+class BenchUnavailable(RuntimeError):
+    """A durable localization cannot take its test bench right now.
+
+    ``reason`` is ``busy`` when the bench already hosts an unfinished
+    localization or a calibration, or ``quarantined`` when a previous
+    localization on that bench left an unsettled attempt that still waits for
+    a calibration.
+    """
+
+    def __init__(self, bench, reason):
+        super().__init__(f'test bench {bench!r} is unavailable: {reason}')
+        self.bench = bench
         self.reason = reason
 
 
@@ -656,6 +672,14 @@ _KILL_WAIT = 5.0
 _IDLE_SECONDS = 30.0
 _FINISHED_TTL = 60.0
 
+# Durable localization bounds.
+_MAX_DURABLE_JOBS = 32
+_DURABLE_NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
+_LOOKUP_MAX_BYTES = 4096
+# Marker observation results: a revision whose real result never reached a
+# trusted 0/1 classification, kept separately from ordinary probe states.
+_UNSETTLED = 'unsettled'
+
 
 def _pool_revisions(revisions):
     revisions = tuple(revisions)
@@ -680,6 +704,20 @@ def _pool_command(command):
             raise ValueError('probe command arguments must be strings')
         normalised.append(argument)
     return tuple(normalised)
+
+
+def _durable_name(value, label):
+    """Validate a durable job or bench identifier."""
+    if not isinstance(value, str) or _DURABLE_NAME_RE.fullmatch(value) is None:
+        raise ValueError(
+            f'{label} must be 1-64 ASCII letters, digits, underscores or hyphens')
+    return value
+
+
+def _durable_timeout(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError('durable command timeout must be a positive number')
+    return float(value)
 
 
 def _claim_capacity(root, slots):
@@ -1168,6 +1206,103 @@ class ProbePool:
             raise RuntimeError(reply.get('message', 'pool rejected the rollback request'))
         raise ValueError(reply.get('message', 'pool rejected the rollback request'))
 
+    def submit_durable(self, job, bench, revisions, command, lookup, *, timeout=3):
+        """Accept (or re-open) one durable version localization.
+
+        The localization is persisted in the pool directory: a caller exiting
+        after acceptance never cancels it, and a hard-killed broker can be
+        replaced by another process that takes the same ``job`` back over via
+        :meth:`open_durable`.  Re-submitting an existing ``job`` with the same
+        parameters returns the original localization; different parameters for
+        the same ``job`` raise ``ValueError``.  A pool keeps at most 32
+        distinct jobs, including finished ones.
+
+        The trusted ``command`` and ``lookup`` each run with their own positive
+        ``timeout``; ``command`` receives the revision as its last argument,
+        while ``lookup`` receives an attempt id.  Both run through the same
+        slots and FIFO as ordinary probes.
+        """
+        job = _durable_name(job, 'job')
+        bench = _durable_name(bench, 'bench')
+        revisions = _pool_revisions(revisions)
+        command = _pool_command(command)
+        lookup = _pool_command(lookup)
+        timeout = _durable_timeout(timeout)
+        message = {
+            'op': 'submit_durable', 'job': job, 'bench': bench,
+            'revisions': list(revisions), 'command': list(command),
+            'lookup': list(lookup), 'timeout': timeout,
+            'owner_pid': os.getpid(), 'cwd': os.getcwd(),
+            'token': uuid.uuid4().hex,
+        }
+        reply = _rpc(self._root, message)
+        if reply.get('ok'):
+            return DurableHandle(self._root, job, message['token'])
+        kind = reply.get('kind')
+        if kind == 'bench':
+            raise BenchUnavailable(bench, reply.get('reason', 'busy'))
+        if kind == 'runtime':
+            raise RuntimeError(reply.get('message', 'pool rejected the durable request'))
+        raise ValueError(reply.get('message', 'pool rejected the durable request'))
+
+    def open_durable(self, job):
+        """Re-open a previously accepted durable localization from any process."""
+        job = _durable_name(job, 'job')
+        reply = _rpc(self._root, {
+            'op': 'open_durable', 'job': job,
+            'owner_pid': os.getpid(), 'token': uuid.uuid4().hex,
+        })
+        if reply.get('ok'):
+            return DurableHandle(self._root, job, reply['token'])
+        raise ValueError(reply.get('message', 'unknown durable localization job'))
+
+    def recover_bench(self, bench, job, calibration, *, timeout=3):
+        """Calibrate a quarantined test bench and, on success, release it.
+
+        The trusted ``calibration`` command runs exactly as supplied with
+        ``REGRESSION_BENCH`` in its environment, sharing ordinary probe slots
+        and the FIFO.  Only the ``job`` whose unsettled attempt caused the
+        current quarantine is accepted; an already-running calibration reports
+        :class:`BenchUnavailable` with reason ``busy``.  Returns ``True`` only
+        when the command exits 0 after the bench has been fully cleaned,
+        leaving quarantine; every other real result returns ``False`` and
+        keeps the bench quarantined so the call can be retried.
+        """
+        bench = _durable_name(bench, 'bench')
+        job = _durable_name(job, 'job')
+        calibration = _pool_command(calibration)
+        timeout = _durable_timeout(timeout)
+        message = {
+            'op': 'recover_bench', 'bench': bench, 'job': job,
+            'calibration': list(calibration), 'timeout': timeout,
+            'owner_pid': os.getpid(), 'token': uuid.uuid4().hex,
+        }
+        reply = _rpc(self._root, message)
+        if not reply.get('ok'):
+            kind = reply.get('kind')
+            if kind == 'bench':
+                raise BenchUnavailable(bench, reply.get('reason', 'busy'))
+            if kind == 'runtime':
+                raise RuntimeError(reply.get('message', 'bench recovery failed'))
+            raise ValueError(reply.get('message', 'bench recovery failed'))
+        # The calibration runs through the ordinary FIFO; block on the broker
+        # until it reaches a terminal verdict instead of polling a record the
+        # broker may already have cleared.
+        deadline = time.monotonic() + timeout + 30.0
+        while True:
+            status = _rpc(self._root, {
+                'op': 'recover_status', 'bench': bench, 'token': message['token'],
+                'wait_timeout': max(0.1, min(5.0, deadline - time.monotonic())),
+            })
+            if not status.get('ok'):
+                if status.get('kind') == 'bench':
+                    raise BenchUnavailable(bench, status.get('reason', 'busy'))
+                raise RuntimeError(status.get('message', 'bench recovery failed'))
+            if status.get('finished'):
+                return bool(status.get('success'))
+            if time.monotonic() >= deadline:
+                raise TimeoutError('timed out waiting for bench calibration')
+
 
 class ProbeHandle:
     """An independent handle for one accepted localization request."""
@@ -1216,6 +1351,41 @@ class ProbeHandle:
         if not reply.get('ok'):
             raise RuntimeError(reply.get('message', 'could not cancel request'))
         return bool(reply.get('accepted'))
+
+
+class DurableHandle:
+    """Handle for one durable, broker-restart-proof version localization."""
+
+    def __init__(self, root, job, token):
+        self._root = root
+        self._job = job
+        self._token = token
+
+    @property
+    def job(self):
+        return self._job
+
+    def __repr__(self):
+        return f'DurableHandle({self._job!r})'
+
+    def result(self, wait_timeout=None):
+        reply = _rpc(self._root, {
+            'op': 'durable_result', 'job': self._job, 'token': self._token,
+            'wait_timeout': wait_timeout,
+        })
+        if not reply.get('ok'):
+            if reply.get('kind') == 'wait_timeout':
+                raise TimeoutError('timed out waiting for durable localization result')
+            if reply.get('kind') == 'value':
+                raise ValueError(reply.get('message', 'unknown durable localization job'))
+            raise RuntimeError(reply.get('message', 'durable localization failed'))
+        observations = tuple(Evidence(*item) for item in reply.get('observations', ()))
+        kind = reply.get('kind')
+        if kind == 'boundary':
+            return Boundary(reply['last_good'], reply['first_bad'], observations)
+        if kind == 'inconclusive':
+            raise Inconclusive(reply['message'], observations)
+        raise RuntimeError(f'unknown durable result {kind!r}')
 
 
 class ReleaseCheckHandle:
@@ -1335,10 +1505,11 @@ class _Probe:
     __slots__ = ('request', 'revision', 'index', 'process', 'leader', 'started', 'deadline',
                  'phase', 'status', 'reason', 'term_deadline', 'kill_deadline', 'abandoned',
                  'check', 'side', 'stdout_buf', 'output_limit', 'stdio_done', 'stdin_view',
-                 'stdin_file')
+                 'stdin_file', 'durable', 'djob', 'dbench', 'attempt', 'adopted')
 
     def __init__(self, request, revision, index, process, started, deadline,
-                 check=None, side=None):
+                 check=None, side=None, durable=None, djob=None, dbench=None,
+                 attempt=None, adopted=False):
         self.request = request
         self.revision = revision
         self.index = index
@@ -1355,11 +1526,36 @@ class _Probe:
         # Release-check probes occupy an ordinary slot but belong to a check.
         self.check = check
         self.side = side
-        self.stdout_buf = bytearray() if check is not None else None
+        # Durable localization probes (``dexec`` / ``dlook``) and bench
+        # calibration probes (``dcal``) share the same slots and FIFO.
+        self.durable = durable
+        self.djob = djob
+        self.dbench = dbench
+        self.attempt = attempt
+        self.adopted = adopted
+        self.stdout_buf = bytearray() if check is not None or durable == 'dlook' else None
         self.output_limit = False
-        self.stdio_done = check is None
+        self.stdio_done = check is None and durable != 'dlook'
         self.stdin_view = None
         self.stdin_file = None
+
+
+class _AdoptedProcess:
+    """Minimal stand-in for a durable child process orphaned by a hard kill.
+
+    The original broker died before classifying the child, so its exit code is
+    unknowable: only its process group membership matters while the broker
+    cleans the bench.  ``poll`` stays ``None`` while group members remain and
+    reports a synthetic failure once the group is gone, which durable
+    finalisation always treats as an unclassified attempt.
+    """
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
 
 
 class _Recorder:
@@ -1568,6 +1764,117 @@ class _Request:
         self.kept = None                # delivered Rollback.kept for rollback requests
 
 
+class _DurableJob:
+    """Broker-side, restart-persisted state machine of one durable localization."""
+
+    __slots__ = ('job', 'bench', 'revisions', 'command', 'lookup', 'timeout', 'cwd',
+                 'tokens', 'observations', 'attempts', 'good', 'bad', 'awaiting',
+                 'terminal', 'kind', 'message', 'condition', 'path')
+
+    def __init__(self, job, bench, revisions, command, lookup, timeout, cwd, path):
+        self.job = job
+        self.bench = bench
+        self.revisions = tuple(revisions)
+        self.command = tuple(command)
+        self.lookup = tuple(lookup)
+        self.timeout = timeout
+        self.cwd = cwd
+        # Every open handle (including each cross-process re-open) is allowed
+        # to observe the terminal result.
+        self.tokens = set()
+        # list[Evidence]
+        self.observations = []
+        # revision -> attempt record dict (persisted alongside the job)
+        self.attempts = {}
+        self.good = 0
+        self.bad = len(self.revisions) - 1
+        self.awaiting = 'left'
+        self.terminal = False
+        self.kind = None
+        self.message = None
+        self.condition = threading.Condition()
+        self.path = path
+
+    def to_record(self):
+        return {
+            'job': self.job, 'bench': self.bench,
+            'revisions': list(self.revisions), 'command': list(self.command),
+            'lookup': list(self.lookup), 'timeout': self.timeout, 'cwd': self.cwd,
+            'tokens': sorted(self.tokens),
+            'observations': [[item.revision, item.result] for item in self.observations],
+            'attempts': self.attempts, 'good': self.good, 'bad': self.bad,
+            'awaiting': self.awaiting, 'terminal': self.terminal,
+            'kind': self.kind, 'message': self.message,
+        }
+
+    @classmethod
+    def from_record(cls, record, path):
+        job = cls(
+            record['job'], record['bench'], tuple(record['revisions']),
+            tuple(record['command']), tuple(record['lookup']),
+            float(record['timeout']), record.get('cwd') or str(path.parent),
+            path)
+        job.tokens = set(record.get('tokens', ()))
+        job.observations = [Evidence(*item) for item in record.get('observations', ())]
+        job.attempts = {key: dict(value) for key, value in record.get('attempts', {}).items()}
+        job.good = int(record.get('good', 0))
+        job.bad = int(record.get('bad', len(job.revisions) - 1))
+        job.awaiting = record.get('awaiting', 'left')
+        job.terminal = bool(record.get('terminal'))
+        job.kind = record.get('kind')
+        job.message = record.get('message')
+        return job
+
+    def fingerprint(self):
+        """Canonical parameter set a re-submission must match exactly."""
+        return {
+            'bench': self.bench, 'revisions': list(self.revisions),
+            'command': list(self.command), 'lookup': list(self.lookup),
+            'timeout': self.timeout,
+        }
+
+    def next_revision(self):
+        if self.awaiting == 'left':
+            return self.revisions[self.good]
+        if self.awaiting == 'right':
+            return self.revisions[self.bad]
+        if self.awaiting == 'search' and self.bad - self.good > 1:
+            return self.revisions[(self.good + self.bad) // 2]
+        return None
+
+
+class _DurableBench:
+    """Per-test-bench exclusivity and quarantine bookkeeping."""
+
+    __slots__ = ('bench', 'quarantine', 'calibration', 'path', 'condition',
+                 'last_verdict')
+
+    def __init__(self, bench, path):
+        self.bench = bench
+        # None, or the job whose unsettled attempt locked the bench down.
+        self.quarantine = None
+        # Persisted only while a calibration is in flight; a hard kill leaves
+        # it behind so restart knows none of its verdicts are confirmed.
+        self.calibration = None
+        self.path = path
+        self.condition = threading.Condition()
+        # In-memory only: (token, 'success'/'failure') of the latest finished
+        # calibration, so its single waiter can collect the verdict after the
+        # persisted slot has already been released for retries.
+        self.last_verdict = None
+
+    def to_record(self):
+        return {'bench': self.bench, 'quarantine': self.quarantine,
+                'calibration': self.calibration}
+
+    @classmethod
+    def from_record(cls, record, path):
+        bench = cls(record['bench'], path)
+        bench.quarantine = record.get('quarantine')
+        bench.calibration = record.get('calibration')
+        return bench
+
+
 class _Broker:
     def __init__(self, root, slots):
         self.root = root
@@ -1591,7 +1898,13 @@ class _Broker:
         # handles need not survive a service restart.
         self.checks = {}
         self.recorders = []
+        # Durable localization state lives on disk and survives a SIGKILL.
+        self.durable_dir = self.root / 'durable'
+        self.durable_jobs = {}
+        self.durable_benches = {}
+        self._load_durable()
         self.server = None
+        self._recover_durable()
 
     # -- persisted release state -------------------------------------------
 
@@ -1603,6 +1916,206 @@ class _Broker:
         for name in names:
             if name.startswith('check-'):
                 shutil.rmtree(self.root / name, ignore_errors=True)
+
+    # -- durable localization persistence ----------------------------------
+
+    def _durable_job_path(self, job):
+        return self.durable_dir / 'jobs' / (job + '.json')
+
+    def _durable_bench_path(self, bench):
+        return self.durable_dir / 'benches' / (bench + '.json')
+
+    def _load_durable(self):
+        jobs_dir = self.durable_dir / 'jobs'
+        benches_dir = self.durable_dir / 'benches'
+        try:
+            job_names = sorted(os.listdir(jobs_dir))
+        except OSError:
+            job_names = []
+        for name in job_names:
+            if not name.endswith('.json'):
+                continue
+            path = jobs_dir / name
+            try:
+                record = json.loads(path.read_text(encoding='utf-8'))
+                job = _DurableJob.from_record(record, path)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            self.durable_jobs[job.job] = job
+        try:
+            bench_names = sorted(os.listdir(benches_dir))
+        except OSError:
+            bench_names = []
+        for name in bench_names:
+            if not name.endswith('.json'):
+                continue
+            path = benches_dir / name
+            try:
+                record = json.loads(path.read_text(encoding='utf-8'))
+                bench = _DurableBench.from_record(record, path)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            self.durable_benches[bench.bench] = bench
+
+    def _save_durable_job(self, job):
+        job.path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_text(job.path, json.dumps(job.to_record(), separators=(',', ':')))
+
+    def _save_durable_bench(self, bench):
+        bench.path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_text(bench.path, json.dumps(bench.to_record(), separators=(',', ':')))
+
+    def _bench_state(self, bench):
+        state = self.durable_benches.get(bench)
+        if state is None:
+            state = _DurableBench(bench, self._durable_bench_path(bench))
+            self.durable_benches[bench] = state
+        return state
+
+    def _bench_holder(self, bench):
+        """The non-terminal durable localization currently owning a bench."""
+        for job in self.durable_jobs.values():
+            if job.bench == bench and not job.terminal:
+                return job
+        return None
+
+    def _bench_busy_reason(self, bench):
+        """``busy`` / ``quarantined`` while the bench refuses new work, else None."""
+        state = self.durable_benches.get(bench)
+        if state is not None and state.quarantine is not None:
+            return 'quarantined'
+        if state is not None and state.calibration is not None:
+            return 'busy'
+        if self._bench_holder(bench) is not None:
+            return 'busy'
+        return None
+
+    def _recover_durable(self):
+        """Take over durable work left behind by a hard-killed broker.
+
+        Every child of the dead broker whose verdict was never recorded is
+        unknowable (the exit code died with its parent), so such an attempt is
+        never trusted: its process group is reaped first, and only then may the
+        trusted lookup recover the real result.  A calibration with no
+        confirmed success is discarded and the bench stays quarantined.
+        """
+        now = time.monotonic()
+        table = _proc_table(self.proc_root)
+        # A calibration never gets to persist a confirmed success mid-flight;
+        # drop the record and keep the quarantine for an explicit retry.  Any
+        # calibration group still alive is adopted purely so it gets reaped:
+        # its exit can never confirm a success for the discarded record.
+        for state in self.durable_benches.values():
+            if state.calibration is not None:
+                leader = state.calibration.get('leader')
+                if isinstance(leader, int) and leader > 0:
+                    members = _group_members(leader, table)
+                    if members:
+                        process = _AdoptedProcess(leader)
+                        probe = _Probe(None, state.bench, -1, process, now,
+                                       now + max(1.0, float(
+                                           state.calibration.get('timeout', 3))),
+                                       durable='dcal', djob=None, dbench=state.bench,
+                                       adopted=True)
+                        probe.phase = 'stopping'
+                        probe.reason = 'restart'
+                        probe.term_deadline = now
+                        self.probes.append(probe)
+                        self._signal(leader, signal.SIGTERM)
+                state.calibration = None
+                self._save_durable_bench(state)
+        self._reconcile_unsettled()
+        for job in self.durable_jobs.values():
+            for revision, attempt in job.attempts.items():
+                phase = attempt.get('phase')
+                leader = attempt.get('leader')
+                if phase in ('exec', 'cleanup'):
+                    members = (_group_members(leader, table)
+                               if isinstance(leader, int) and leader > 0 else set())
+                    if members:
+                        # Adopt the orphaned group so the serve loop reaps it
+                        # through the ordinary stop machinery before lookup.
+                        self._adopt_durable(job, revision, attempt, leader, now, members)
+                    else:
+                        # No surviving group: the verdict is unknowable, so the
+                        # bench ledger gets the single allowed lookup.
+                        self._recover_attempt(job, revision, attempt, now)
+                elif phase == 'look':
+                    # An interrupted lookup is simply retried after any group
+                    # cleanup; it never classifies an attempt by itself.
+                    leader = attempt.get('look_leader')
+                    members = (_group_members(leader, table)
+                               if isinstance(leader, int) and leader > 0 else set())
+                    if members:
+                        self._adopt_durable(job, revision, attempt, leader, now,
+                                            members, kind='dlook')
+                    else:
+                        self._recover_attempt(job, revision, attempt, now)
+        # Re-queue whatever still has work; the FIFO ordering of a fresh broker
+        # starts with recovered durable work ahead of later submissions.
+        self._enqueue_recovered_durable(now)
+
+    def _adopt_durable(self, job, revision, attempt, leader, now, members, kind='dexec'):
+        process = _AdoptedProcess(leader)
+        probe = _Probe(None, revision, job.revisions.index(revision), process, now,
+                       now + job.timeout, durable=kind, djob=job.job, dbench=job.bench,
+                       attempt=attempt['attempt'], adopted=True)
+        probe.phase = 'stopping'
+        probe.reason = 'restart'
+        probe.term_deadline = now
+        self.probes.append(probe)
+        self._signal(leader, signal.SIGTERM)
+        attempt['phase'] = 'cleanup'
+        attempt['adopted'] = True
+        self._save_durable_job(job)
+
+    def _recover_attempt(self, job, revision, attempt, now):
+        """Route one unclassified attempt toward its single allowed lookup."""
+        if attempt.get('result') in ('pass', 'fail'):
+            return
+        attempt['phase'] = 'look'
+        attempt.pop('leader', None)
+        attempt.pop('look_leader', None)
+        self._save_durable_job(job)
+
+    def _reconcile_unsettled(self):
+        """Make every job carrying an unsettled attempt terminal and quarantined.
+
+        A hard kill could fall between the two persisted records; this rebuilds
+        the invariant that an unsettled attempt ends its job and locks its
+        bench, no matter which write was the last one on disk.
+        """
+        for job in self.durable_jobs.values():
+            unsettled = any(attempt.get('phase') == 'unsettled'
+                            for attempt in job.attempts.values())
+            if not unsettled:
+                continue
+            state = self._bench_state(job.bench)
+            if state.quarantine is None:
+                state.quarantine = job.job
+                self._save_durable_bench(state)
+            if not job.terminal:
+                if not any(item.result == _UNSETTLED for item in job.observations):
+                    for revision, attempt in job.attempts.items():
+                        if attempt.get('phase') == 'unsettled':
+                            job.observations.append(Evidence(revision, _UNSETTLED))
+                self._finish_durable(job, 'inconclusive',
+                                     'durable probe could not confirm a real result')
+
+    def _enqueue_recovered_durable(self, now):
+        for job in self.durable_jobs.values():
+            if job.terminal:
+                continue
+            pending_lookup = any(attempt.get('phase') == 'look'
+                                 for attempt in job.attempts.values())
+            if pending_lookup:
+                for revision, attempt in job.attempts.items():
+                    if attempt.get('phase') == 'look':
+                        self.queue.append(('dlook', job.job, revision))
+                continue
+            revision = job.next_revision()
+            if revision is not None:
+                self.queue.append(('durable', job.job, revision))
 
     def _load_generations(self):
         try:
@@ -1863,6 +2376,14 @@ class _Broker:
             return self._submit_rollback(message)
         if operation == 'cancel':
             return self._cancel(message)
+        if operation == 'submit_durable':
+            return self._submit_durable(message)
+        if operation == 'open_durable':
+            return self._open_durable(message)
+        if operation == 'recover_bench':
+            return self._recover_bench(message)
+        if operation == 'recover_status':
+            return self._recover_status(message)
         if operation == 'publish_start':
             return self._publish_start(message)
         if operation == 'publish_finish':
@@ -1883,7 +2404,7 @@ class _Broker:
             return self._promote(message)
         if operation in ('check_result',):
             raise AssertionError('check_result is handled by the server loop')
-        if operation == 'result':
+        if operation in ('result', 'durable_result', 'recover_status'):
             raise AssertionError('result is handled by the server loop')
         return {'ok': False, 'kind': 'error', 'message': 'unknown pool operation'}
 
@@ -2164,6 +2685,150 @@ class _Broker:
             request.probe.abandoned = True
         return {'ok': True, 'accepted': True}
 
+    # -- durable localization requests -------------------------------------
+
+    def _submit_durable(self, message):
+        try:
+            job = _durable_name(message.get('job'), 'job')
+            bench = _durable_name(message.get('bench'), 'bench')
+            revisions = _pool_revisions(message.get('revisions'))
+            command = _pool_command(message.get('command'))
+            lookup = _pool_command(message.get('lookup'))
+            timeout = _durable_timeout(message.get('timeout'))
+            cwd = message.get('cwd')
+            if not isinstance(cwd, str) or not os.path.isdir(cwd):
+                cwd = str(self.root)
+            token = message.get('token')
+            if not isinstance(token, str) or not token:
+                raise ValueError('invalid request token')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        existing = self.durable_jobs.get(job)
+        if existing is not None:
+            expected = {
+                'bench': bench, 'revisions': list(revisions),
+                'command': list(command), 'lookup': list(lookup),
+                'timeout': timeout,
+            }
+            if existing.fingerprint() != expected:
+                return {'ok': False, 'kind': 'value',
+                        'message': f'durable job {job!r} already exists with different parameters'}
+            existing.tokens.add(token)
+            self._save_durable_job(existing)
+            return {'ok': True, 'job': job, 'token': token}
+        reason = self._bench_busy_reason(bench)
+        if reason is not None:
+            return {'ok': False, 'kind': 'bench', 'reason': reason}
+        if len(self.durable_jobs) >= _MAX_DURABLE_JOBS:
+            return {'ok': False, 'kind': 'runtime',
+                    'message': f'pool already holds {_MAX_DURABLE_JOBS} durable jobs'}
+        path = self._durable_job_path(job)
+        djob = _DurableJob(job, bench, revisions, command, lookup, timeout, cwd, path)
+        djob.tokens.add(token)
+        # Persist acceptance before anything can run: a caller that exits at
+        # this point never withdraws the order, and a restart finds the job.
+        self.durable_jobs[job] = djob
+        self._save_durable_job(djob)
+        # Make sure the bench record exists so its exclusivity is visible even
+        # before the first probe launches.
+        self._save_durable_bench(self._bench_state(bench))
+        now = time.monotonic()
+        self.queue.append(('durable', job, djob.next_revision()))
+        self.assign_waiters(now)
+        return {'ok': True, 'job': job, 'token': token}
+
+    def _open_durable(self, message):
+        job = message.get('job')
+        djob = self.durable_jobs.get(job) if isinstance(job, str) else None
+        if djob is None:
+            return {'ok': False, 'kind': 'value',
+                    'message': f'unknown durable localization job {job!r}'}
+        token = message.get('token')
+        if not isinstance(token, str) or not token:
+            return {'ok': False, 'kind': 'value', 'message': 'invalid request token'}
+        djob.tokens.add(token)
+        self._save_durable_job(djob)
+        return {'ok': True, 'job': job, 'token': token}
+
+    def _lookup_durable(self, message):
+        djob = self.durable_jobs.get(message.get('job'))
+        if djob is None or message.get('token') not in djob.tokens:
+            raise KeyError('unknown durable localization job')
+        return djob
+
+    def durable_result_reply(self, message):
+        try:
+            djob = self._lookup_durable(message)
+        except KeyError as error:
+            return {'ok': False, 'kind': 'value', 'message': error.args[0]}
+        if not djob.terminal:
+            return None
+        observations = [[item.revision, item.result] for item in djob.observations]
+        reply = {'ok': True, 'kind': djob.kind, 'observations': observations}
+        if djob.kind == 'boundary':
+            reply['last_good'] = djob.revisions[djob.good]
+            reply['first_bad'] = djob.revisions[djob.bad]
+        else:
+            reply['message'] = djob.message
+        return reply
+
+    def _recover_bench(self, message):
+        try:
+            bench = _durable_name(message.get('bench'), 'bench')
+            job = _durable_name(message.get('job'), 'job')
+            calibration = _pool_command(message.get('calibration'))
+            timeout = _durable_timeout(message.get('timeout'))
+            token = message.get('token')
+            if not isinstance(token, str) or not token:
+                raise ValueError('invalid request token')
+        except ValueError as error:
+            return {'ok': False, 'kind': 'value', 'message': str(error)}
+        state = self.durable_benches.get(bench)
+        if state is None or state.quarantine is None:
+            return {'ok': False, 'kind': 'value',
+                    'message': f'bench {bench!r} is not quarantined'}
+        if state.quarantine != job:
+            return {'ok': False, 'kind': 'value',
+                    'message': (f'bench {bench!r} is quarantined by job '
+                                f'{state.quarantine!r}, not {job!r}')}
+        if state.calibration is not None:
+            return {'ok': False, 'kind': 'bench', 'reason': 'busy'}
+        # A new calibration supersedes any transient verdict of an earlier one.
+        state.last_verdict = None
+        state.calibration = {
+            'token': token, 'command': list(calibration), 'timeout': timeout,
+            'cwd': str(self.root),
+        }
+        self._save_durable_bench(state)
+        now = time.monotonic()
+        # The calibration shares the ordinary FIFO and slots; the bench group
+        # must be fully reaped before it is admitted (assign_waiters enforces
+        # this and keeps the entry queued while cleanup continues).
+        self.queue.append(('dcal', bench, None))
+        self.assign_waiters(now)
+        return {'ok': True}
+
+    def _recover_status(self, message):
+        bench = message.get('bench')
+        token = message.get('token')
+        state = self.durable_benches.get(bench) if isinstance(bench, str) else None
+        if state is not None and state.last_verdict is not None \
+                and state.last_verdict[0] == token:
+            # This caller's calibration has finished; collect its verdict even
+            # when a failure already released the slot for a retry.
+            return {'ok': True, 'finished': True,
+                    'success': state.last_verdict[1] == 'success'}
+        if state is None or state.quarantine is None:
+            return {'ok': False, 'kind': 'value',
+                    'message': f'bench {bench!r} is not quarantined'}
+        calibration = state.calibration
+        if calibration is None or calibration.get('token') != token:
+            return {'ok': False, 'kind': 'bench', 'reason': 'busy'}
+        if calibration.get('verdict') is None:
+            return None
+        return {'ok': True, 'finished': True,
+                'success': calibration.get('verdict') == 'success'}
+
     def result_reply(self, message):
         try:
             request = self._lookup(message)
@@ -2189,12 +2854,26 @@ class _Broker:
         # Only replay probes hold test-resource slots; recorders never do.
         return len(self.probes)
 
+    def _bench_in_cleanup(self, bench):
+        """True while a process group of the bench is still being reaped."""
+        return any(probe.dbench == bench for probe in self.probes)
+
     def assign_waiters(self, now):
+        # Durable entries that cannot take their bench yet (a group is still
+        # being cleaned) go back to the front in their original order, so the
+        # shared FIFO is preserved without blocking other benches' free slots.
+        deferred = []
         while self.occupied() < self.slots and self.queue:
             entry = self.queue.popleft()
-            if isinstance(entry, tuple) and entry and entry[0] == 'check':
-                self._assign_check(entry, now)
-                continue
+            if isinstance(entry, tuple) and entry:
+                tag = entry[0]
+                if tag == 'check':
+                    self._assign_check(entry, now)
+                    continue
+                if tag in ('durable', 'dlook', 'dcal'):
+                    if not self._assign_durable(entry, now):
+                        deferred.append(entry)
+                    continue
             request = self.requests.get(entry)
             if request is None or request.terminal or request.cancelled:
                 if request is not None:
@@ -2213,6 +2892,352 @@ class _Broker:
                 continue
             request.pending = False
             self.launch(request, revision, now)
+        if deferred:
+            self.queue.extendleft(reversed(deferred))
+
+    def _assign_durable(self, entry, now):
+        """Launch one durable queue entry; False means its bench is not clean."""
+        tag, key, revision = entry
+        if tag == 'dcal':
+            return self._assign_calibration(key, now)
+        djob = self.durable_jobs.get(key)
+        if djob is None or djob.terminal:
+            return True
+        if self._bench_in_cleanup(djob.bench):
+            return False
+        if tag == 'dlook':
+            attempt = djob.attempts.get(revision)
+            if attempt is None or attempt.get('phase') != 'look':
+                return True
+            if attempt.get('result') in ('pass', 'fail'):
+                return True
+            self.launch_durable_lookup(djob, revision, attempt, now)
+            return True
+        attempt = djob.attempts.get(revision)
+        if attempt is not None or djob.next_revision() != revision:
+            # The version was already launched (or the plan moved on); never
+            # start a second execution command for the same job/version.
+            return True
+        self.launch_durable_exec(djob, revision, now)
+        return True
+
+    def _assign_calibration(self, bench, now):
+        state = self.durable_benches.get(bench)
+        if state is None or state.quarantine is None or state.calibration is None:
+            return True
+        calibration = state.calibration
+        if calibration.get('verdict') is not None or calibration.get('started'):
+            return True
+        if self._bench_in_cleanup(bench):
+            return False
+        self.launch_calibration(state, now)
+        return True
+
+    def _durable_env(self, djob, attempt_id):
+        env = dict(os.environ)
+        env['REGRESSION_BENCH'] = djob.bench
+        env['REGRESSION_ATTEMPT_ID'] = attempt_id
+        return env
+
+    def launch_durable_exec(self, djob, revision, now):
+        """Start the one allowed execution command of a job/version."""
+        attempt_id = uuid.uuid4().hex
+        # Persist the attempt before spawning so a hard kill can never lose
+        # the fact that this version was started, which forbids a re-run.
+        attempt = {'attempt': attempt_id, 'revision': revision, 'phase': 'exec',
+                   'result': None, 'leader': None}
+        djob.attempts[revision] = attempt
+        self._save_durable_job(djob)
+        args = [*djob.command, revision]
+        try:
+            process = subprocess.Popen(
+                args, cwd=djob.cwd,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=self._durable_env(djob, attempt_id),
+                start_new_session=True, close_fds=True)
+        except OSError:
+            # The command never started, so no trusted 0/1 can exist. Execution
+            # is never retried: the bench ledger gets to answer via lookup.
+            attempt['phase'] = 'look'
+            attempt.pop('leader', None)
+            self._save_durable_job(djob)
+            self.queue.append(('dlook', djob.job, revision))
+            return
+        attempt['leader'] = process.pid
+        self._save_durable_job(djob)
+        probe = _Probe(None, revision, djob.revisions.index(revision), process, now,
+                       now + djob.timeout, durable='dexec', djob=djob.job,
+                       dbench=djob.bench, attempt=attempt_id)
+        self.probes.append(probe)
+
+    def launch_durable_lookup(self, djob, revision, attempt, now):
+        """Ask the bench ledger to attest the real result of one attempt."""
+        attempt_id = attempt['attempt']
+        args = [*djob.lookup, attempt_id]
+        try:
+            process = subprocess.Popen(
+                args, cwd=djob.cwd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=self._durable_env(djob, attempt_id),
+                start_new_session=True, close_fds=True)
+        except OSError:
+            # The trusted lookup itself cannot run: the attempt stays
+            # unconfirmable and the version is settled as unsettled rather
+            # than distinguished by re-running the operation.
+            self._settle_unsettled(djob, revision)
+            return
+        os.set_blocking(process.stdout.fileno(), False)
+        attempt['phase'] = 'look'
+        attempt['look_leader'] = process.pid
+        self._save_durable_job(djob)
+        probe = _Probe(None, revision, djob.revisions.index(revision), process, now,
+                       now + djob.timeout, durable='dlook', djob=djob.job,
+                       dbench=djob.bench, attempt=attempt_id)
+        self.probes.append(probe)
+        if self.server is not None:
+            self.server.add_reader(
+                process.stdout,
+                lambda fd, j=djob.job, r=revision: self._read_durable_lookup(j, r, fd))
+
+    def _find_durable_probe(self, job_name, revision, kind):
+        for probe in self.probes:
+            if (probe.durable == kind and probe.djob == job_name
+                    and probe.revision == revision):
+                return probe
+        return None
+
+    def _read_durable_lookup(self, job_name, revision, fd):
+        djob = self.durable_jobs.get(job_name)
+        probe = self._find_durable_probe(job_name, revision, 'dlook')
+        if djob is None or probe is None or djob.terminal:
+            self._drain_fd(fd.fileno())
+            return
+        try:
+            chunk = os.read(fd.fileno(), 65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            probe.stdio_done = True
+            return
+        if not chunk:
+            probe.stdio_done = True
+            return
+        if len(probe.stdout_buf) >= _LOOKUP_MAX_BYTES:
+            probe.output_limit = True
+            return
+        room = _LOOKUP_MAX_BYTES - len(probe.stdout_buf)
+        probe.stdout_buf.extend(chunk[:room])
+        if len(chunk) > room:
+            probe.output_limit = True
+
+    def launch_calibration(self, state, now):
+        """Run the trusted calibration command exactly as supplied."""
+        calibration = state.calibration
+        env = dict(os.environ)
+        env['REGRESSION_BENCH'] = state.bench
+        try:
+            process = subprocess.Popen(
+                list(calibration['command']),
+                cwd=calibration.get('cwd') or str(self.root),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=env,
+                start_new_session=True, close_fds=True)
+        except OSError:
+            calibration['verdict'] = 'failure'
+            calibration['finished'] = True
+            self._save_durable_bench(state)
+            return
+        calibration['started'] = True
+        calibration['leader'] = process.pid
+        self._save_durable_bench(state)
+        probe = _Probe(None, state.bench, -1, process, now,
+                       now + float(calibration['timeout']),
+                       durable='dcal', djob=None, dbench=state.bench)
+        self.probes.append(probe)
+
+    # -- durable probe finalisation ----------------------------------------
+
+    def finalize_durable_probe(self, probe):
+        if probe.durable == 'dcal':
+            self._finalize_calibration(probe)
+            return
+        djob = self.durable_jobs.get(probe.djob)
+        if djob is None or djob.terminal:
+            return
+        attempt = djob.attempts.get(probe.revision)
+        if attempt is None or attempt.get('attempt') != probe.attempt:
+            return
+        if probe.durable == 'dlook':
+            self._finalize_lookup(djob, probe, attempt)
+        else:
+            self._finalize_exec(djob, probe, attempt)
+
+    def _finalize_exec(self, djob, probe, attempt):
+        try:
+            probe.process.poll()
+        except OSError:
+            pass
+        trusted = (not probe.adopted and probe.reason == 'exit'
+                   and probe.status in (0, 1))
+        if trusted:
+            state = 'pass' if probe.status == 0 else 'fail'
+            attempt['phase'] = 'done'
+            attempt['result'] = state
+            attempt.pop('leader', None)
+            self._save_durable_job(djob)
+            self._dispatch_durable(djob, probe.revision, state)
+            return
+        # No trustworthy 0/1 (timeout, odd exit, launch loss, broker restart):
+        # the real operation may already have happened.  The group has been
+        # reaped by the stop machinery; let the bench ledger answer once.
+        attempt['phase'] = 'look'
+        attempt.pop('leader', None)
+        self._save_durable_job(djob)
+        self.queue.append(('dlook', djob.job, probe.revision))
+        self.assign_waiters(time.monotonic())
+
+    def _finalize_lookup(self, djob, probe, attempt):
+        try:
+            probe.process.poll()
+        except OSError:
+            pass
+        if not probe.stdio_done and not probe.adopted:
+            self._drain_fd(probe.process.stdout.fileno())
+            probe.stdio_done = True
+        if self.server is not None and not probe.adopted:
+            self.server.remove_reader(probe.process.stdout)
+        if not probe.adopted:
+            try:
+                probe.process.stdout.close()
+            except OSError:
+                pass
+        if probe.adopted:
+            # A lookup interrupted by a service restart is safe to retry: it
+            # is a read of the bench ledger, never a new bench operation.
+            attempt['phase'] = 'look'
+            attempt.pop('look_leader', None)
+            self._save_durable_job(djob)
+            self.queue.append(('dlook', djob.job, probe.revision))
+            return
+        recovered = None
+        if (probe.reason == 'exit' and probe.status == 0 and not probe.output_limit
+                and bytes(probe.stdout_buf) in (b'pass\n', b'fail\n')):
+            recovered = bytes(probe.stdout_buf)[:4].decode('ascii')
+        if recovered is not None:
+            attempt['phase'] = 'done'
+            attempt['result'] = recovered
+            attempt.pop('look_leader', None)
+            self._save_durable_job(djob)
+            self._dispatch_durable(djob, probe.revision, recovered)
+            return
+        attempt['phase'] = 'unsettled'
+        attempt['result'] = None
+        attempt.pop('look_leader', None)
+        self._settle_unsettled(djob, probe.revision)
+
+    def _finalize_calibration(self, probe):
+        state = self.durable_benches.get(probe.dbench)
+        if state is None:
+            return
+        if probe.adopted:
+            # A calibration whose broker died has no confirmed verdict; its
+            # group is reaped here and the bench simply stays quarantined.
+            return
+        if state.calibration is None:
+            return
+        calibration = state.calibration
+        try:
+            probe.process.poll()
+        except OSError:
+            pass
+        success = (not probe.adopted and probe.reason == 'exit'
+                   and probe.status == 0)
+        # The verdict is retained only in memory for the waiting caller: the
+        # persisted record is cleared so a failure can be retried and a hard
+        # kill can never leave a confirmed-looking calibration behind.
+        verdict = 'success' if success else 'failure'
+        calibration['verdict'] = verdict
+        state.last_verdict = (calibration.get('token'), verdict)
+        if success:
+            # The group is reaped before this finalisation runs, so the bench
+            # is clean and may leave quarantine atomically with the verdict.
+            state.quarantine = None
+        # Drop the on-disk/persisted calibration slot either way: success
+        # leaves quarantine, failure leaves the bench open for an explicit
+        # recovery retry.
+        state.calibration = None
+        self._save_durable_bench(state)
+        with state.condition:
+            state.condition.notify_all()
+
+    def _settle_unsettled(self, djob, revision):
+        """Mark one version unsettled, end the job and quarantine the bench."""
+        djob.observations.append(Evidence(revision, _UNSETTLED))
+        state = self._bench_state(djob.bench)
+        if state.quarantine is None:
+            state.quarantine = djob.job
+        # Persist the quarantine before the terminal job: a hard kill in
+        # between can never leave an unsettled job on a bench that looks free.
+        self._save_durable_bench(state)
+        self.queue = deque(
+            entry for entry in self.queue
+            if not (isinstance(entry, tuple) and len(entry) >= 2
+                    and entry[0] in ('durable', 'dlook') and entry[1] == djob.job))
+        self._finish_durable(djob, 'inconclusive',
+                             'durable probe could not confirm a real result')
+
+    def _finish_durable(self, djob, kind, message=None):
+        if djob.terminal:
+            return
+        djob.terminal = True
+        djob.kind = kind
+        djob.message = message
+        self._save_durable_job(djob)
+        with djob.condition:
+            djob.condition.notify_all()
+
+    def _dispatch_durable(self, djob, revision, state):
+        """Advance the endpoint-then-bisect state machine with persisted state."""
+        if djob.terminal:
+            return
+        djob.observations.append(Evidence(revision, state))
+        index = djob.revisions.index(revision)
+        if djob.awaiting == 'left':
+            if state == 'pass':
+                djob.awaiting = 'right'
+            else:
+                self._finish_durable(djob, 'inconclusive',
+                                     'endpoints must bracket a passing and failing revision')
+                self._save_durable_job(djob)
+                return
+        elif djob.awaiting == 'right':
+            if state == 'fail':
+                if djob.bad - djob.good <= 1:
+                    self._finish_durable(djob, 'boundary')
+                    self._save_durable_job(djob)
+                    return
+                djob.awaiting = 'search'
+            else:
+                self._finish_durable(djob, 'inconclusive',
+                                     'endpoints must bracket a passing and failing revision')
+                self._save_durable_job(djob)
+                return
+        elif djob.awaiting == 'search':
+            if state == 'pass':
+                djob.good = index
+            else:
+                djob.bad = index
+            if djob.bad - djob.good <= 1:
+                self._finish_durable(djob, 'boundary')
+                self._save_durable_job(djob)
+                return
+        self._save_durable_job(djob)
+        nxt = djob.next_revision()
+        if nxt is None:
+            self._finish_durable(djob, 'boundary')
+            self._save_durable_job(djob)
+            return
+        self.queue.append(('durable', djob.job, nxt))
 
     def _assign_check(self, entry, now):
         _tag, check_id, side = entry
@@ -2743,8 +3768,9 @@ class _Broker:
         members = {probe.leader: _group_members(probe.leader, table) for probe in self.probes}
         for probe in list(self.probes):
             is_check = probe.check is not None
-            if is_check and probe.phase == 'running' and not probe.abandoned and now < probe.deadline:
-                # A normally running check probe waits for its receipt pipe to
+            waits_for_stdout = is_check or probe.durable == 'dlook'
+            if waits_for_stdout and probe.phase == 'running' and not probe.abandoned and now < probe.deadline:
+                # A probe that reports over a pipe waits for that pipe to
                 # reach EOF before finalisation; cancellation and its timeout
                 # still take effect below, even when the probe writes nothing.
                 if not probe.stdio_done and probe.process.poll() is None:
@@ -2797,6 +3823,11 @@ class _Broker:
             self.probes.remove(probe)
         if probe.check is not None:
             self.finalize_check_probe(probe)
+            return
+        if probe.durable is not None:
+            self.finalize_durable_probe(probe)
+            # Releasing the slot may admit the next shared-FIFO entry at once.
+            self.assign_waiters(time.monotonic())
             return
         request = probe.request
         request.probe = None
@@ -2890,6 +3921,8 @@ class _Broker:
     def cleanup_owners(self, now):
         # A live owner (for example one parked in a ``publish_release`` read)
         # keeps its accepted requests; a vanished owner is taken over promptly.
+        # Durable localizations are deliberately absent here: an owner exiting
+        # after acceptance never withdraws the order.
         for request in list(self.requests.values()):
             if request.terminal or request.cancelled:
                 continue
@@ -2937,7 +3970,10 @@ class _Broker:
         return (bool(self.probes) or self.publishing is not None
                 or bool(self.recorders)
                 or any(not req.terminal for req in self.requests.values())
-                or any(not check.terminal for check in self.checks.values()))
+                or any(not check.terminal for check in self.checks.values())
+                or any(not djob.terminal for djob in self.durable_jobs.values())
+                or any(state.calibration is not None
+                       for state in self.durable_benches.values()))
 
     def next_wakeup(self, now):
         wakeups = []
@@ -3151,6 +4187,42 @@ class _Server:
                 deadline = None
             self.waiters.append((connection, message, deadline))
             return
+        if message.get('op') == 'durable_result':
+            reply = self.broker.durable_result_reply(message)
+            if reply is not None:
+                self.reply(connection, reply)
+                return
+            wait_timeout = message.get('wait_timeout')
+            if wait_timeout is not None:
+                if isinstance(wait_timeout, bool) or not isinstance(wait_timeout, (int, float)) or wait_timeout < 0:
+                    self.reply(connection, {'ok': False, 'kind': 'value',
+                                            'message': 'wait_timeout must be non-negative or None'})
+                    return
+                deadline = time.monotonic() + float(wait_timeout)
+                if float(wait_timeout) == 0:
+                    self.reply(connection, {'ok': False, 'kind': 'wait_timeout',
+                                            'message': 'timed out waiting for durable localization result'})
+                    return
+            else:
+                deadline = None
+            self.waiters.append((connection, message, deadline))
+            return
+        if message.get('op') == 'recover_status':
+            reply = self.broker._recover_status(message)
+            if reply is not None:
+                self.reply(connection, reply)
+                return
+            wait_timeout = message.get('wait_timeout')
+            if wait_timeout is not None:
+                if isinstance(wait_timeout, bool) or not isinstance(wait_timeout, (int, float)) or wait_timeout < 0:
+                    self.reply(connection, {'ok': False, 'kind': 'value',
+                                            'message': 'wait_timeout must be non-negative or None'})
+                    return
+                deadline = time.monotonic() + float(wait_timeout)
+            else:
+                deadline = None
+            self.waiters.append((connection, message, deadline))
+            return
         if message.get('op') == 'check_result':
             reply = self.broker.check_result_reply(message)
             if reply is not None:
@@ -3186,6 +4258,12 @@ class _Server:
             if message.get('op') == 'check_result':
                 reply = self.broker.check_result_reply(message)
                 timeout_message = 'timed out waiting for release-check result'
+            elif message.get('op') == 'durable_result':
+                reply = self.broker.durable_result_reply(message)
+                timeout_message = 'timed out waiting for durable localization result'
+            elif message.get('op') == 'recover_status':
+                reply = self.broker._recover_status(message)
+                timeout_message = 'timed out waiting for bench calibration'
             else:
                 reply = self.broker.result_reply(message)
                 timeout_message = 'timed out waiting for localization result'

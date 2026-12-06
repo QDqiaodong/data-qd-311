@@ -1,5 +1,8 @@
 import io
 import json
+import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -8,9 +11,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from demo import exercise
-from regression import (Cancelled, Evidence, Inconclusive, ProbePool, ProbeHandle,
-                        ReleaseGateDenied, ReleaseStorageFull, Rollback, locate,
-                        plan_rollback)
+from regression import (BenchUnavailable, Cancelled, DurableHandle, Evidence,
+                        Inconclusive, ProbePool, ProbeHandle, ReleaseGateDenied,
+                        ReleaseStorageFull, Rollback, locate, plan_rollback)
 
 
 class RegressionTests(unittest.TestCase):
@@ -650,3 +653,325 @@ class ReleaseCheckTests(unittest.TestCase):
         follow = self.pool.submit_release_check(g1, 'r1', self.record,
                                                 trace_limit=4096)
         self.assertEqual(follow.result(30).status, 'approved')
+
+
+# ---------------------------------------------------------------------------
+# Durable, broker-restart-proof version localizations
+# ---------------------------------------------------------------------------
+
+DURABLE_PROBE_SOURCE = r'''
+import json, os, sys, time
+from pathlib import Path
+
+root = Path(os.environ["FIXTURE_ROOT"])
+bench = os.environ["REGRESSION_BENCH"]
+attempt = os.environ["REGRESSION_ATTEMPT_ID"]
+revision = sys.argv[-1]
+
+with (root / "starts.log").open("a") as handle:
+    handle.write(bench + ":" + revision + ":" + attempt + "\n")
+
+hold = root / ("hold-" + bench)
+noreceipt = root / ("noreceipt-" + bench)
+no_receipt = noreceipt.exists() and revision in noreceipt.read_text().split()
+
+(root / ("opdone-" + bench + "-" + revision)).write_text(attempt)
+if not no_receipt:
+    record = {"attempt": attempt, "bench": bench, "revision": revision,
+              "result": "pass" if revision in ("r1", "r2") else "fail"}
+    with (root / "ledger.jsonl").open("a") as handle:
+        handle.write(json.dumps(record) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+if hold.exists() and revision in hold.read_text().split():
+    (root / ("ready-" + bench + "-" + revision)).write_text(attempt)
+    while hold.exists() and revision in hold.read_text().split():
+        time.sleep(0.02)
+
+if no_receipt:
+    raise SystemExit(2)
+raise SystemExit(0 if revision in ("r1", "r2") else 1)
+'''
+
+DURABLE_LOOKUP_SOURCE = r'''
+import json, os, sys
+from pathlib import Path
+
+root = Path(os.environ["FIXTURE_ROOT"])
+attempt = sys.argv[-1]
+path = root / "ledger.jsonl"
+if path.exists():
+    for line in path.read_text().splitlines():
+        record = json.loads(line)
+        if record["attempt"] == attempt:
+            sys.stdout.write(record["result"] + "\n")
+            raise SystemExit(0)
+sys.stdout.write("missing\n")
+raise SystemExit(0)
+'''
+
+DURABLE_CALIBRATION_SOURCE = r'''
+import os, sys
+from pathlib import Path
+
+root = Path(os.environ["FIXTURE_ROOT"])
+bench = os.environ["REGRESSION_BENCH"]
+mode = root / "calib-mode"
+verdict = mode.read_text().strip() if mode.exists() else "ok"
+with (root / "calib.log").open("a") as handle:
+    handle.write(bench + ":" + verdict + "\n")
+raise SystemExit(0 if verdict == "ok" else 1)
+'''
+
+DURABLE_REVISIONS = ('r1', 'r2', 'r3', 'r4')
+
+
+def broker_pid(pool_root):
+    result = subprocess.run(
+        ['pgrep', '-f', f'regression.py --broker {pool_root}'],
+        capture_output=True, text=True)
+    pids = [int(pid) for pid in result.stdout.split()]
+    return pids[0] if pids else None
+
+
+def kill_broker(pool_root):
+    pid = broker_pid(pool_root)
+    if pid is not None:
+        os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and broker_pid(pool_root) is not None:
+        time.sleep(0.02)
+
+
+def durable_commands(root):
+    root = Path(root)
+    probe = root / 'durable_probe.py'
+    lookup = root / 'durable_lookup.py'
+    calibration = root / 'durable_calibration.py'
+    probe.write_text(DURABLE_PROBE_SOURCE)
+    lookup.write_text(DURABLE_LOOKUP_SOURCE)
+    calibration.write_text(DURABLE_CALIBRATION_SOURCE)
+    return ([sys.executable, '-B', str(probe)],
+            [sys.executable, '-B', str(lookup)],
+            [sys.executable, '-B', str(calibration)])
+
+
+class DurableLocalizationTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = TemporaryDirectory()
+        self.temp = Path(self._temp.name)
+        os.environ['FIXTURE_ROOT'] = str(self.temp)
+        self.probe, self.lookup, self.calibration = durable_commands(self.temp)
+        self.pool = ProbePool(self.temp / 'pool', 1)
+
+    def tearDown(self):
+        kill_broker(self.temp / 'pool')
+        self._temp.cleanup()
+
+    def test_validates_names_and_parameters(self):
+        pool = self.pool
+        for bad in ('', 'x' * 65, 'has space', 'slash/x', 'dot.x', '中国'):
+            with self.assertRaises(ValueError):
+                pool.submit_durable(bad, 'bench', DURABLE_REVISIONS,
+                                    self.probe, self.lookup)
+            with self.assertRaises(ValueError):
+                pool.submit_durable('job', bad, DURABLE_REVISIONS,
+                                    self.probe, self.lookup)
+        with self.assertRaises(ValueError):
+            pool.submit_durable('job', 'bench', ('only',), self.probe, self.lookup)
+        with self.assertRaises(ValueError):
+            pool.submit_durable('job', 'bench', DURABLE_REVISIONS,
+                                ['x'] * 33, self.lookup)
+        with self.assertRaises(ValueError):
+            pool.submit_durable('job', 'bench', DURABLE_REVISIONS,
+                                self.probe, ['y'] * 33)
+        with self.assertRaises(ValueError):
+            pool.submit_durable('job', 'bench', DURABLE_REVISIONS,
+                                self.probe, self.lookup, timeout=0)
+        with self.assertRaises(ValueError):
+            pool.open_durable('unknown job')
+
+    def test_boundary_endpoints_then_bisect_with_unique_attempts(self):
+        handle = self.pool.submit_durable(
+            'job', 'bench', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        self.assertIsInstance(handle, DurableHandle)
+        boundary = handle.result(30)
+        self.assertEqual((boundary.last_good, boundary.first_bad), ('r2', 'r3'))
+        self.assertEqual([item.revision for item in boundary.observations],
+                         ['r1', 'r4', 'r2', 'r3'])
+        starts = [line.split(':') for line
+                  in (self.temp / 'starts.log').read_text().splitlines()]
+        self.assertEqual([parts[1] for parts in starts],
+                         ['r1', 'r4', 'r2', 'r3'])
+        # Every attempt id is pool-wide unique and the revision is the exec
+        # command's last argument (verified by the fixture's ledger mapping).
+        self.assertEqual(len({parts[2] for parts in starts}), 4)
+
+    def test_resubmission_returns_original_without_rerunning(self):
+        first = self.pool.submit_durable(
+            'job', 'bench', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        self.assertEqual(first.result(30).first_bad, 'r3')
+        starts = (self.temp / 'starts.log').read_text()
+        second = self.pool.submit_durable(
+            'job', 'bench', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        self.assertEqual(second.result(10).first_bad, 'r3')
+        # No new process started for the identical re-submission.
+        self.assertEqual((self.temp / 'starts.log').read_text(), starts)
+        with self.assertRaises(ValueError):
+            self.pool.submit_durable(
+                'job', 'bench', ('r1', 'r2'), self.probe, self.lookup)
+
+    def test_bench_exclusivity_and_reasons(self):
+        (self.temp / 'hold-bench-a').write_text('r1')
+        self.pool.submit_durable(
+            'job-a', 'bench-a', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        wait_for(self.temp / 'ready-bench-a-r1')
+        with self.assertRaises(BenchUnavailable) as caught:
+            self.pool.submit_durable(
+                'job-b', 'bench-a', DURABLE_REVISIONS, self.probe, self.lookup)
+        self.assertEqual(caught.exception.reason, 'busy')
+        # A different bench is accepted and ordinary probes keep using the pool.
+        other = self.pool.submit_durable(
+            'job-c', 'bench-c', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        ordinary = self.temp / 'ordinary.py'
+        ordinary.write_text('import sys\nraise SystemExit(0 if sys.argv[-1] == "a" else 1)\n')
+        ordinary_boundary = self.pool.submit(
+            ('a', 'b'), [sys.executable, '-B', str(ordinary)]).result(30)
+        self.assertEqual((ordinary_boundary.last_good,
+                          ordinary_boundary.first_bad), ('a', 'b'))
+        (self.temp / 'hold-bench-a').unlink()
+        self.assertEqual(other.result(30).first_bad, 'r3')
+
+    def test_lookup_recovers_result_without_rerunning_after_broker_kill(self):
+        pool_root = self.temp / 'pool'
+        (self.temp / 'hold-bench-x').write_text('r2')
+        handle = self.pool.submit_durable(
+            'job-x', 'bench-x', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        wait_for(self.temp / 'ready-bench-x-r2')
+        job_path = pool_root / 'durable' / 'jobs' / 'job-x.json'
+        record = json.loads(job_path.read_text(encoding='utf-8'))
+        r2_attempt = record['attempts']['r2']['attempt']
+        r2_leader = record['attempts']['r2']['leader']
+
+        # Freeze the broker, let the parked probe really exit unobserved, then
+        # hard-kill the frozen service.
+        pid = broker_pid(pool_root)
+        os.kill(pid, signal.SIGSTOP)
+        (self.temp / 'hold-bench-x').unlink()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and os.path.exists(f'/proc/{r2_leader}'):
+            state = Path(f'/proc/{r2_leader}/stat').read_text(encoding='ascii').split()[2]
+            if state in ('Z', 'X', 'x'):
+                break
+            time.sleep(0.02)
+        os.kill(pid, signal.SIGKILL)
+        kill_broker(pool_root)
+
+        replacement = ProbePool(pool_root, 1)
+        reopened = replacement.open_durable('job-x')
+        boundary = reopened.result(40)
+        self.assertEqual((boundary.last_good, boundary.first_bad), ('r2', 'r3'))
+        # The version's single execution command never ran a second time.
+        r2_lines = [
+            line for line in (self.temp / 'starts.log').read_text().splitlines()
+            if line == f'bench-x:r2:{r2_attempt}']
+        self.assertEqual(len(r2_lines), 1)
+        self.assertEqual(handle.result(40).first_bad, 'r3')
+
+    def test_unconfirmed_attempt_settles_unsettled_and_quarantines_bench(self):
+        pool_root = self.temp / 'pool'
+        (self.temp / 'hold-bench-q').write_text('r2')
+        (self.temp / 'noreceipt-bench-q').write_text('r2')
+        handle = self.pool.submit_durable(
+            'job-q', 'bench-q', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        wait_for(self.temp / 'ready-bench-q-r2')
+        leader = json.loads(
+            (pool_root / 'durable' / 'jobs' / 'job-q.json').read_text()
+        )['attempts']['r2']['leader']
+        pid = broker_pid(pool_root)
+        os.kill(pid, signal.SIGSTOP)
+        (self.temp / 'hold-bench-q').unlink()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and os.path.exists(f'/proc/{leader}'):
+            state = Path(f'/proc/{leader}/stat').read_text(encoding='ascii').split()[2]
+            if state in ('Z', 'X', 'x'):
+                break
+            time.sleep(0.02)
+        os.kill(pid, signal.SIGKILL)
+        kill_broker(pool_root)
+
+        replacement = ProbePool(pool_root, 1)
+        reopened = replacement.open_durable('job-q')
+        with self.assertRaises(Inconclusive) as caught:
+            reopened.result(40)
+        observed = {item.revision: item.result for item in caught.exception.observations}
+        self.assertEqual(observed, {'r1': 'pass', 'r4': 'fail', 'r2': 'unsettled'})
+        with self.assertRaises(BenchUnavailable) as busy:
+            replacement.submit_durable(
+                'job-new', 'bench-q', DURABLE_REVISIONS, self.probe, self.lookup)
+        self.assertEqual(busy.exception.reason, 'quarantined')
+        # Other benches and ordinary requests are unaffected by the quarantine.
+        other = replacement.submit_durable(
+            'job-other', 'bench-ok', DURABLE_REVISIONS, self.probe, self.lookup,
+            timeout=10)
+        self.assertEqual(other.result(30).first_bad, 'r3')
+
+    def test_calibration_failure_holds_and_success_releases_bench(self):
+        (self.temp / 'noreceipt-bench-c').write_text('r1')
+        handle = self.pool.submit_durable(
+            'job-c', 'bench-c', ('r1', 'r3'), self.probe, self.lookup, timeout=10)
+        with self.assertRaises(Inconclusive):
+            handle.result(30)
+        with self.assertRaises(ValueError):
+            self.pool.recover_bench('bench-c', 'someone-else', self.calibration)
+        (self.temp / 'calib-mode').write_text('fail')
+        self.assertFalse(
+            self.pool.recover_bench('bench-c', 'job-c', self.calibration, timeout=10))
+        with self.assertRaises(BenchUnavailable) as busy:
+            self.pool.submit_durable(
+                'after-fail', 'bench-c', ('r1', 'r3'), self.probe, self.lookup)
+        self.assertEqual(busy.exception.reason, 'quarantined')
+        (self.temp / 'calib-mode').write_text('ok')
+        self.assertTrue(
+            self.pool.recover_bench('bench-c', 'job-c', self.calibration, timeout=10))
+        (self.temp / 'noreceipt-bench-c').unlink()
+        new_handle = self.pool.submit_durable(
+            'after-ok', 'bench-c', ('r1', 'r3'), self.probe, self.lookup, timeout=10)
+        self.assertEqual(new_handle.result(30).first_bad, 'r3')
+        # The old job keeps its original unsettled verdict and evidence.
+        with self.assertRaises(Inconclusive) as caught:
+            self.pool.open_durable('job-c').result(10)
+        self.assertEqual(caught.exception.observations[-1],
+                         Evidence('r1', 'unsettled'))
+        self.assertEqual((self.temp / 'calib.log').read_text().splitlines(),
+                         ['bench-c:fail', 'bench-c:ok'])
+
+    def test_job_capacity_counts_finished_localizations(self):
+        for index in range(32):
+            self.pool.submit_durable(
+                f'job{index}', f'bench{index}', DURABLE_REVISIONS,
+                self.probe, self.lookup, timeout=10)
+        with self.assertRaises(RuntimeError):
+            self.pool.submit_durable(
+                'job32', 'bench32', DURABLE_REVISIONS, self.probe, self.lookup)
+        # Re-submitting an existing job never consumes a new capacity entry.
+        handle = self.pool.submit_durable(
+            'job0', 'bench0', DURABLE_REVISIONS, self.probe, self.lookup, timeout=10)
+        self.assertEqual(handle.result(60).first_bad, 'r3')
+
+    def test_owner_exit_does_not_withdraw_durable_order(self):
+        # The caller process exits immediately after acceptance; the broker
+        # keeps the localization and another process re-opens it.
+        script = (
+            'import sys\n'
+            f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
+            'from regression import ProbePool\n'
+            f'pool = ProbePool({str(self.temp / "pool")!r}, 1)\n'
+            f'pool.submit_durable("owner-gone", "bench-g", {tuple(DURABLE_REVISIONS)!r}, '
+            f'{tuple(self.probe)!r}, {tuple(self.lookup)!r}, timeout=10)\n')
+        caller = subprocess.run([sys.executable, '-B', '-c', script],
+                                capture_output=True, text=True)
+        self.assertEqual(caller.returncode, 0, caller.stderr)
+        boundary = self.pool.open_durable('owner-gone').result(40)
+        self.assertEqual((boundary.last_good, boundary.first_bad), ('r2', 'r3'))
